@@ -10,6 +10,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -17,6 +18,9 @@
 namespace mr::local {
 using Bytes = std::vector<uint8_t>;
 inline constexpr size_t artLimit = 2u*1024*1024;
+inline std::filesystem::path utf8Path(std::string_view value) {
+    return std::filesystem::path(std::u8string(value.begin(),value.end()));
+}
 
 // One worker, with one pending request per kind. Changing tracks never builds
 // up a queue of old reads. Cocos and FMOD calls stay on the main thread.
@@ -140,7 +144,7 @@ struct Art { Bytes cover,banner; };
 inline Art readArt(std::string const& path) {
     Art art;
     try {
-        auto audio = std::filesystem::u8path(path);
+        auto audio = utf8Path(path);
         auto stem = audio;
         stem.replace_extension();
         auto find = [](auto const& base,auto const& suffixes) -> Bytes {

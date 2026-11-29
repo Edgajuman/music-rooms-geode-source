@@ -109,7 +109,7 @@ void silenceVanillaMenu() {
     auto expected = GameManager::get()->getMenuMusicFile();
     auto current = fmod ? fmod->getActiveMusic(0) : std::string();
     if (!expected.empty() && !current.empty() &&
-        std::filesystem::u8path(expected).filename() == std::filesystem::u8path(current).filename())
+        mr::local::utf8Path(expected).filename() == mr::local::utf8Path(current).filename())
         fmod->stopMusic(0);
 }
 
@@ -120,7 +120,7 @@ struct Clip {
 
 bool validFile(std::string const& path) {
     std::error_code error;
-    return !path.empty() && std::filesystem::is_regular_file(std::filesystem::u8path(path), error);
+    return !path.empty() && std::filesystem::is_regular_file(mr::local::utf8Path(path), error);
 }
 
 std::vector<Clip> captureCatalog() {
@@ -429,7 +429,7 @@ class LocalMusic : public CCNode {
         auto generation = m_generation;
         mr::local::Worker::get().queue(mr::local::Worker::Audio,[this,generation,path=m_now.path] {
             mr::local::Bytes bytes;
-            try { bytes = mr::local::readFile(std::filesystem::u8path(path),audioCap); } catch (...) {}
+            try { bytes = mr::local::readFile(mr::local::utf8Path(path),audioCap); } catch (...) {}
             if (mr::local::Worker::get().stopping()) return;
             Loader::get()->queueInMainThread([this,generation,bytes=std::move(bytes)]() mutable {
                 if (generation != m_generation) return;
