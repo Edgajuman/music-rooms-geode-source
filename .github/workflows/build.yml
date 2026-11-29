@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Select the legacy game and SDK
         run: node tools/prepare-target.cjs 2.2081
-      - uses: geode-sdk/build-geode-mod@e754b8fb032396edc36a18b2da370fe284d2236c # v1
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
         id: legacy
         with:
           target: Win64
