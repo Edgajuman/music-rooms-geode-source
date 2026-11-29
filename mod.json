@@ -3,9 +3,9 @@
   "gd": { "win": "2.2091" },
   "id": "akiomae.music-rooms",
   "name": "Music Rooms",
-  "version": "v1.0.1",
+  "version": "v1.0.2",
   "developer": "Akiomae",
-  "description": "Geometry Dash's offline library, personal listening, and EdgaBot Music Rooms.",
+  "description": "Shuffle your downloaded songs, build a personal queue, or join a public listening room without leaving Geometry Dash.",
   "links": {
     "source": "https://github.com/Edgajuman/music-rooms-geode-source",
     "homepage": "https://edgabot.akiomae.xyz/music_rooms"
