@@ -1,5 +1,6 @@
 #pragma once
 
+#include "GeodeCompat.hpp"
 #include "Playlists.hpp"
 #include "Skin.hpp"
 #include <Geode/ui/TextInput.hpp>
@@ -115,7 +116,7 @@ private:
         else if (page) --page;
         refresh();
     }
-    void close(CCObject*) { m_name->unfocus(); if (m_actions.close) m_actions.close(); }
+    void close(CCObject*) { blur(); if (m_actions.close) m_actions.close(); }
 
     bool build(float width,float height,bool local,mr::lists::Shelf& shelf,Actions actions) {
         if (!CCNode::init()) return false;
@@ -192,7 +193,7 @@ public:
         m_page=static_cast<size_t>(at-all.begin())/folderCount;
         pick(std::move(id));
     }
-    void blur() { m_name->unfocus(); }
+    void blur() { mr::compat::blur(m_name); }
     void refresh() {
         using namespace skin;
         auto const& shelf=m_shelf->all();

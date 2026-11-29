@@ -21,6 +21,7 @@
 #include "AudioRelay.hpp"
 #include "DeviceCredential.hpp"
 #include "DockLayout.hpp"
+#include "GeodeCompat.hpp"
 #include "LocalMedia.hpp"
 #include "PlaybackSave.hpp"
 #include "PlaylistPane.hpp"
@@ -579,7 +580,8 @@ public:
 
 using WebCallback = Function<void(web::WebResponse)>;
 void prepareRequest(web::WebRequest& request, bool authenticated, int seconds = 50) {
-    request.followRedirects(false).timeout(asp::Duration::fromSecs(seconds));
+    request.followRedirects(false);
+    mr::compat::webTimeout(request, seconds);
     if (authenticated && !token.empty()) request.header("Authorization", "Bearer " + token);
 }
 void getWithParams(std::string path, bool authenticated, int seconds,
@@ -1970,7 +1972,7 @@ class Panel final : public Popup {
             if (!quickSettings) return;
             m_mainLayer->addChild(quickSettings,100);
         }
-        input->unfocus();
+        mr::compat::blur(input);
         input->setEnabled(false);
         m_buttonMenu->setVisible(false);
         quickSettings->refresh();
@@ -2027,7 +2029,7 @@ class Panel final : public Popup {
             m_mainLayer->addChild(playlistPane,100);
         }
         listTarget.clear(); ++view; searching=false; message.clear();
-        input->unfocus(); input->setEnabled(false); m_buttonMenu->setVisible(false);
+        mr::compat::blur(input); input->setEnabled(false); m_buttonMenu->setVisible(false);
         playlistPane->setVisible(true);
         playlistPane->open(std::move(id));
     }
@@ -2626,11 +2628,19 @@ class $modify(MusicRoomsMenuAudio, GameManager) {
 };
 
 class $modify(MusicRoomsInLevel, PlayLayer) {
+#if GEODE_COMP_GD_VERSION == 22081
+    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+#else
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+#endif
         const auto previous = sceneAudio;
         Panel::closeForGameplay();
         applyScene(SceneAudio::Playing);
+#if GEODE_COMP_GD_VERSION == 22081
+        if (PlayLayer::init(level,useReplay,dontCreateObjects)) return true;
+#else
         if (PlayLayer::init(level,dontCreateObjects)) return true;
+#endif
         applyScene(previous);
         return false;
     }
