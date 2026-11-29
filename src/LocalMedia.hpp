@@ -25,7 +25,7 @@ inline std::filesystem::path utf8Path(std::string_view value) {
 // One worker, with one pending request per kind. Changing tracks never builds
 // up a queue of old reads. Cocos and FMOD calls stay on the main thread.
 class Worker {
-    std::array<std::function<void()>,3> m_jobs;
+    std::array<std::function<void()>,4> m_jobs;
     std::mutex m_lock;
     std::condition_variable m_ready;
     std::atomic<bool> m_stop {false};
@@ -44,7 +44,7 @@ class Worker {
     }
     Worker() : m_thread([this] { run(); }) {}
 public:
-    enum Lane { Audio, Catalog, Artwork };
+    enum Lane { Audio, Catalog, Artwork, Import };
     static Worker& get() { static auto* worker = new Worker(); return *worker; }
     bool stopping() const { return m_stop.load(); }
     void queue(Lane lane,std::function<void()> job) {

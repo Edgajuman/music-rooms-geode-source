@@ -14,7 +14,9 @@ Your personal queue and playhead are saved when you close the game. If you were 
 
 **Playlists and favorites** are saved on this computer, separately for Local and Personal. Open **Playlists** to create, rename, or play a list. Choose **Add** to search and save songs, or tap the heart on a song to add it to Favorites. A selected list keeps its order, shuffle and loop settings when the game closes.
 
-Local songs can display embedded MP3 art or a matching PNG/JPEG placed next to the audio (for example, `12345.png`, `12345-cover.jpg`, or `12345-banner.png`). Only songs already available to the game are included in the local player.
+Use **Files** or **Folder** in Local mode to make a playlist from MP3, FLAC, OGG, WAV, or AIFF on your PC. The mod remembers their paths; it does not copy or upload the files. Local songs can show embedded MP3 art or a matching cover or banner beside the file.
+
+Drag the icon beside a track to move it. Hold it over a page arrow to move a track across pages. Use **Link** or **Playlist** in Personal mode to send a full URL from your browser, including on older versions where the in-game field strips punctuation. With the updated EdgaBot server, tracks download fully before playback and the next track is prepared in the background.
 
 On Windows x64, choose the matching download: **Geometry Dash 2.2091 + Geode 6.1.0** or **Geometry Dash 2.2081 + Geode 5.0.0 or newer 5.x**. Install only one build.
 

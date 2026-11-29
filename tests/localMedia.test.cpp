@@ -1,4 +1,6 @@
 #include "../src/LocalMedia.hpp"
+#include "../src/LocalImport.hpp"
+#include "../src/TrackOrder.hpp"
 #include <cassert>
 #include <chrono>
 #include <future>
@@ -35,8 +37,27 @@ int main() {
     write(banner,wide);
     auto images=readArt(file.string());
     assert(images.cover==cover && images.banner==wide);
+    auto sub=temp/"my albums";
+    assert(std::filesystem::create_directory(sub));
+    auto extra = sub/std::filesystem::path(u8"Crepúsculo.FLAC");
+    write(extra,{1,2,3});
+    auto scan=scanAudio({temp},true,4,[]{return false;});
+    assert(scan.files.size()==2 && !scan.limited);
+    assert(scan.files[1].title==utf8(extra.stem()));
+    scan=scanAudio({file,extra,file,front},false,4,[]{return false;});
+    assert(scan.files.size()==2);
+    scan=scanAudio({temp},true,1,[]{return false;});
+    assert(scan.files.size()==1 && scan.limited);
+    assert(scanAudio({temp},true,4,[]{return true;}).files.empty());
+    assert(std::filesystem::remove(extra)); assert(std::filesystem::remove(sub));
     assert(std::filesystem::remove(file)); assert(std::filesystem::remove(front)); assert(std::filesystem::remove(banner));
     assert(std::filesystem::remove(temp));
+
+    std::vector<int> list{1,2,3,4,5,6};
+    assert(mr::order::move(list,1,3) && (list==std::vector<int>{1,3,4,2,5,6}));
+    assert(mr::order::relocated(1,1,3)==3 && mr::order::relocated(2,1,3)==1);
+    assert(mr::order::move(list,5,0) && (list==std::vector<int>{6,1,3,4,2,5}));
+    assert(mr::order::relocated(4,5,0)==5 && !mr::order::move(list,20,0));
 
     auto& worker=Worker::get();
     std::promise<std::thread::id> started;

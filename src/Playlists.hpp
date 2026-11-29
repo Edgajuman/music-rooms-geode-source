@@ -1,6 +1,8 @@
 #pragma once
 
 #include "PlaybackSave.hpp"
+#include "LocalImport.hpp"
+#include "TrackOrder.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -50,7 +52,8 @@ class Shelf {
     matjson::Value clean(matjson::Value const& item) const {
         if (!m_local) return mr::save::track(item);
         const auto song = item.get<int64_t>("songId").unwrapOrDefault();
-        if (song < -26 || song > std::numeric_limits<int>::max() || !song) return {};
+        if (song < std::numeric_limits<int>::min() || song > std::numeric_limits<int>::max() || !song ||
+            (song < -26 && !mr::local::externalId(static_cast<int>(song)))) return {};
         return localTrack(static_cast<int>(song),field(item,"title"),field(item,"author"));
     }
     void save() const {
@@ -171,6 +174,13 @@ public:
         }
         if (added) { ++list->revision; save(); }
         return added;
+    }
+    bool move(std::string_view id,size_t from,size_t to) {
+        auto list=find(id);
+        if (!list || !mr::order::move(list->tracks,from,to)) return false;
+        ++list->revision;
+        save();
+        return true;
     }
     bool remove(std::string_view id,std::string_view track) {
         auto list = find(id);

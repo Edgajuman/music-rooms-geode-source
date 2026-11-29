@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GeodeCompat.hpp"
+#include "OrderDrag.hpp"
 #include "Playlists.hpp"
 #include "Skin.hpp"
 #include <Geode/ui/TextInput.hpp>
@@ -34,6 +35,7 @@ private:
     std::array<CCMenuItemSpriteExtra*,trackCount> m_tracks {},m_remove {};
     std::array<CCLabelBMFont*,folderCount> m_folderLabels {};
     std::array<CCLabelBMFont*,trackCount> m_trackTitle {},m_artist {};
+    std::array<CCSprite*,trackCount> m_grips {};
 
     mr::lists::List* list() const { return m_shelf->find(m_id); }
     static void show(CCMenuItemSpriteExtra* item,bool visible) { item->setVisible(visible); item->setEnabled(visible); }
@@ -152,9 +154,10 @@ private:
         m_favoriteIcon=glyph(cardLayer,"heart",21,189,12,accent);
         for (size_t i=0;i<trackCount;++i) {
             auto y = 164-i*25.f;
-            m_trackTitle[i] = label(cardLayer," ",176,y+3,.53f,text,true);
-            m_artist[i] = label(cardLayer," ",176,y-6,.41f,dim,true);
-            m_tracks[i] = button("",301,y,267,21,menu_selector(PlaylistPane::playRow),static_cast<int>(i),{},true);
+            m_grips[i] = glyph(cardLayer,"list",173,y,9,accent);
+            m_trackTitle[i] = label(cardLayer," ",186,y+3,.53f,text,true);
+            m_artist[i] = label(cardLayer," ",186,y-6,.41f,dim,true);
+            m_tracks[i] = button("",309,y,254,21,menu_selector(PlaylistPane::playRow),static_cast<int>(i),{},true);
             m_remove[i] = button("",449,y,18,18,menu_selector(PlaylistPane::removeRow),static_cast<int>(i),"minus");
         }
         button("",29,71,20,13,menu_selector(PlaylistPane::pages),0,"prev",true);
@@ -175,6 +178,15 @@ private:
         m_shuffle=label(cardLayer," ",342,43,.40f,dim);
         m_loop=label(cardLayer," ",409,43,.40f,dim);
         m_stop=button("",447,43,20,20,menu_selector(PlaylistPane::stop),0,"close");
+        if (auto drag=OrderDrag::create({164,272,164,25,10,280,360,72,trackCount},{
+            [this] { return list() && list()->tracks.size()>1; },
+            [this] { return m_trackPage*trackCount; },
+            [this] { auto selected=list(); return selected?selected->tracks.size():size_t{}; },
+            [this](int direction) { if (direction>0) ++m_trackPage; else if (m_trackPage) --m_trackPage; refresh(); },
+            [this](size_t from,size_t to) {
+                if (m_shelf->move(m_id,from,to)) { m_message="Orden guardado."; refresh(); }
+            }
+        })) cardLayer->addChild(drag,4);
         open();
         return true;
     }
@@ -194,6 +206,7 @@ public:
         pick(std::move(id));
     }
     void blur() { mr::compat::blur(m_name); }
+    void inform(std::string message) { m_message=std::move(message); refresh(); }
     void refresh() {
         using namespace skin;
         auto const& shelf=m_shelf->all();
@@ -220,11 +233,12 @@ public:
             auto j=m_trackPage*trackCount+i;
             bool exists=j<total; show(m_tracks[i],exists); show(m_remove[i],exists);
             m_trackTitle[i]->setVisible(exists); m_artist[i]->setVisible(exists);
+            if (m_grips[i]) m_grips[i]->setVisible(exists && selected->tracks.size()>1);
             if (!exists) continue;
             rounded(m_ink,164,153-i*25.f,273,22,5,side);
             auto const& item=selected->tracks[j];
-            put(m_trackTitle[i],mr::lists::field(item,"title"),250,.53f,62);
-            put(m_artist[i],mr::lists::field(item,"author"),250,.41f,55);
+            put(m_trackTitle[i],mr::lists::field(item,"title"),243,.53f,62);
+            put(m_artist[i],mr::lists::field(item,"author"),243,.41f,55);
         }
         show(m_rename,m_id!=mr::lists::favorites); show(m_delete,m_id!=mr::lists::favorites);
         m_listen->setEnabled(total!=0);
@@ -235,7 +249,8 @@ public:
         put(m_loop,selected->loop?"Bucle: SI":"Bucle: NO",41,.4f);
         put(m_foldersPage,fmt::format("{} / {}",m_page+1,(shelf.size()+folderCount-1)/folderCount),37,.42f);
         put(m_tracksPage,total?fmt::format("{} / {}",m_trackPage+1,(total+trackCount-1)/trackCount):"--",42,.42f);
-        put(m_status,m_message.empty()?(total?"Pulsa una pista para empezar desde ahi.":"Anade pistas o marca un corazon en el reproductor."):m_message,296,.44f,105);
+        put(m_status,m_message.empty()?(total>1?"Arrastra por el icono; mantenlo sobre una flecha para cambiar de pagina.":
+            total?"Pulsa la pista para empezar.":"Anade pistas o marca un corazon en el reproductor."):m_message,296,.44f,105);
     }
 };
 } // namespace mr::ui

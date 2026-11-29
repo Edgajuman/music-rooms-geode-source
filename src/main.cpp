@@ -16,9 +16,11 @@
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/utils/async.hpp>
+#include <Geode/utils/file.hpp>
 #include <Geode/utils/general.hpp>
 #include <Geode/utils/web.hpp>
 #include "AudioRelay.hpp"
+#include "CompleteAudio.hpp"
 #include "DeviceCredential.hpp"
 #include "DockLayout.hpp"
 #include "GeodeCompat.hpp"
@@ -149,19 +151,70 @@ std::vector<Clip> captureCatalog() {
 }
 
 class LocalCatalog {
+    static constexpr auto filesKey = "local-external-audio-v1";
     bool m_pending = false;
     Clock::time_point m_after {};
     std::vector<Clip> m_items;
     std::unordered_map<int,size_t> m_index;
+    std::vector<Clip> m_files;
+    std::unordered_map<int,size_t> m_fileIndex;
+    std::unordered_map<std::string,size_t> m_paths;
     unsigned m_revision = 0;
+    void addFile(Clip clip) {
+        const auto i = m_files.size();
+        m_paths.emplace(mr::local::pathKey(clip.path),i);
+        m_fileIndex.emplace(clip.songId,i);
+        m_files.push_back(std::move(clip));
+    }
+    LocalCatalog() {
+        auto saved = Mod::get()->getSavedValue<matjson::Value>(filesKey).asArray().unwrapOrDefault();
+        for (auto const& item : saved) {
+            if (m_files.size()>=mr::local::externalLimit) break;
+            auto id = item.get<int>("id").unwrapOrDefault();
+            auto file = stringAt(item,"path");
+            if (!mr::local::externalId(id) || file.empty() || file.size()>4096 ||
+                m_fileIndex.contains(id) || m_paths.contains(mr::local::pathKey(file))) continue;
+            addFile({mr::save::limit(stringAt(item,"title"),880),"Archivo de tu PC",std::move(file),id});
+        }
+    }
 public:
     static LocalCatalog& get() { static auto* catalog = new LocalCatalog(); return *catalog; }
     std::vector<Clip> const& items() const { return m_items; }
+    std::vector<Clip> const& files() const { return m_files; }
     unsigned revision() const { return m_revision; }
     bool pending() const { return m_pending; }
     Clip const* find(int song) const {
+        if (auto match=m_fileIndex.find(song); match!=m_fileIndex.end()) return &m_files[match->second];
         auto match = m_index.find(song);
         return match == m_index.end() ? nullptr : &m_items[match->second];
+    }
+    std::vector<matjson::Value> import(std::vector<mr::local::ImportFile> const& files) {
+        std::vector<matjson::Value> tracks;
+        auto before=m_files.size();
+        auto id=mr::local::firstExternal;
+        for (auto const& file : files) {
+            auto key=mr::local::pathKey(file.path);
+            auto found=m_paths.find(key);
+            if (found==m_paths.end()) {
+                while (m_fileIndex.contains(id)) --id;
+                if (!mr::local::externalId(id)) continue;
+                addFile({mr::save::limit(file.title,880),"Archivo de tu PC",file.path,id});
+                found=m_paths.find(key);
+            }
+            auto const& clip=m_files[found->second];
+            tracks.push_back(mr::lists::localTrack(clip.songId,clip.title,clip.artist));
+        }
+        if (m_files.size()!=before) {
+            auto saved=matjson::Value::array();
+            for (auto const& clip : m_files) {
+                auto item=matjson::Value::object();
+                item["id"]=clip.songId; item["path"]=clip.path; item["title"]=clip.title;
+                saved.push(std::move(item));
+            }
+            Mod::get()->setSavedValue(filesKey,saved);
+            ++m_revision;
+        }
+        return tracks;
     }
     void refresh(bool force = false) {
         if (m_pending || (!force && Clock::now() < m_after)) return;
@@ -711,8 +764,14 @@ TrackArt localArtwork(std::string const& path) {
 }
 
 bool warmupWindow(unsigned position, unsigned length) {
-    // Long tracks are warmed closer to the transition so the cached audio is still fresh.
-    return length <= 240'000 || position + 90'000 >= length;
+    return length <= 330'000 || position + 180'000 >= length;
+}
+
+std::shared_ptr<mr::CompleteAudio::File> receiveComplete(std::string key,matjson::Value const& data,bool ahead) {
+    const auto count=data.get<int64_t>("bytes").unwrapOrDefault();
+    if (!data.get<bool>("complete").unwrapOrDefault() || count<512 || count>audioCap) return {};
+    return mr::CompleteAudio::get().begin(std::move(key),stringAt(data,"ticket"),static_cast<size_t>(count),ahead,
+        mr::compat::nativePath(Mod::get()->getSaveDir()/"audio-tmp"));
 }
 
 class UpcomingAudio {
@@ -735,31 +794,34 @@ public:
         if (key != m_key) { reset(); m_key = std::move(key); }
         auto now = Clock::now();
         if (!eligible || !m_supported || m_key.empty() || token.empty() ||
-            m_pending || m_attempts >= 3 || now < m_notBefore) return;
+            m_pending || m_attempts >= 11 || now < m_notBefore || mr::CompleteAudio::get().find(m_key)) return;
         m_pending = true;
         m_started = now;
         ++m_attempts;
         m_notBefore = now + std::chrono::seconds(8);
         auto body = matjson::Value::object();
         body["track"] = m_key;
+        body["delivery"] = "complete";
         post(std::move(endpoint),std::move(body),true,[this,generation=m_generation,used=token](web::WebResponse response) {
             m_pending = false;
             auto data = response.json().unwrapOrDefault();
             if (response.code() == 404 && stringAt(data,"code").empty()) m_supported = false;
             if (generation != m_generation || used != token) return;
-            if (response.ok()) m_hintUntil = Clock::now()+std::chrono::seconds(2);
-            if (response.ok() || !transientAudioResponse(response.code())) m_attempts = 3;
+            if (response.code()==200) {
+                if (receiveComplete(m_key,data,true)) m_hintUntil = Clock::now()+std::chrono::seconds(2);
+            } else if (response.code()==204 || (response.code()!=202 && !transientAudioResponse(response.code()))) m_attempts=11;
             m_notBefore = std::max(m_notBefore,Clock::now()+std::chrono::seconds(retrySeconds(response,data)));
-        },10);
+        },12);
     }
 };
 
 // An EdgaBot stream has the same lifetime as the listening session, not the popup
 // or game scene. The stream starts at a server-aligned MP3 frame.
 class StreamPlayback {
-    enum class Stage { Idle, Selected, Preparing, Delay, Opening, Buffered, Ready, Done, Failed };
+    enum class Stage { Idle, Selected, Preparing, Delay, Downloading, Opening, Buffered, Ready, Done, Failed };
     Player m_output;
     std::shared_ptr<mr::AudioRelay> m_relay;
+    std::shared_ptr<mr::CompleteAudio::File> m_file;
     Stage m_stage = Stage::Idle;
     std::string m_endpoint, m_key, m_ticket, m_notice;
     uint64_t m_generation = 0;
@@ -772,6 +834,18 @@ class StreamPlayback {
         if (m_relay) m_relay->stop();
         m_relay.reset();
         m_output.clear();
+        m_file.reset();
+    }
+    void waitForFile(std::shared_ptr<mr::CompleteAudio::File> file, unsigned position) {
+        m_file=std::move(file);
+        m_base=0; m_from=m_lastPosition=position;
+        m_after=Clock::now()+std::chrono::seconds(75);
+        m_stage=Stage::Downloading;
+        m_notice="Descargando el audio completo...";
+    }
+    void fileFailed(bool shared) {
+        if (m_file) { m_file->cancelled=true; m_file->status=mr::CompleteAudio::Status::Failed; }
+        reconnect("No se pudo descargar el audio completo. Puedes reintentar.",4,shared);
     }
     void fail(std::string why, int wait = 0) {
         m_stage = Stage::Failed;
@@ -831,23 +905,25 @@ class StreamPlayback {
     }
     void prepare(unsigned position, bool shared) {
         if (token.empty()) { fail("Vincula tu cuenta de EdgaBot para escuchar."); return; }
+        if (auto hit=mr::CompleteAudio::get().find(m_key)) { waitForFile(std::move(hit),position); return; }
         m_stage = Stage::Preparing;
         m_notice = m_recoveries ? "Reconectando el audio..." : "Preparando el audio...";
         ++m_prepares;
         auto body = matjson::Value::object();
         body["track"] = m_key;
         body["position"] = static_cast<int64_t>(position);
+        body["delivery"] = "complete";
         post(m_endpoint,std::move(body),true,[this,generation=m_generation,used=token,shared,position](web::WebResponse response) {
             if (generation != m_generation) return;
             auto data = response.json().unwrapOrDefault();
             if (response.code() == 202) {
-                if (m_prepares >= 3) {
+                if (m_prepares >= 12) {
                     fail("La pista todavia no esta lista. Puedes reintentar o elegir otra.",4);
                     return;
                 }
                 m_stage = Stage::Delay;
                 m_after = Clock::now() + std::chrono::seconds(std::max(2,retrySeconds(response,data)));
-                m_notice = "El proveedor aun esta preparando la pista...";
+                m_notice = "Preparando la pista completa...";
                 return;
             }
             if (!response.ok()) {
@@ -869,6 +945,11 @@ class StreamPlayback {
             m_ticket = stringAt(data,"ticket");
             if (!mr::device::valid(m_ticket)) {
                 fail("EdgaBot no entrego un enlace valido. Puedes reintentar.",4);
+                return;
+            }
+            if (data.get<bool>("complete").unwrapOrDefault()) {
+                if (auto file=receiveComplete(m_key,data,false)) waitForFile(std::move(file),position);
+                else reconnect("No se pudo iniciar la descarga. Puedes reintentar.",4,shared);
                 return;
             }
             m_base = static_cast<unsigned>(std::clamp<int64_t>(data.get<int64_t>("startMs").unwrapOrDefault(),0,86'400'000));
@@ -901,12 +982,17 @@ public:
     }
     void seek(unsigned position) {
         if (m_key.empty()) return;
+        if (m_stage==Stage::Ready && m_file) {
+            m_output.synchronize(position,true);
+            m_lastPosition=position;
+            return;
+        }
         select(m_endpoint,m_key,position,m_duration);
     }
     void retry(unsigned position) {
         if (m_key.empty()) return;
         if ((m_stage == Stage::Failed || m_stage == Stage::Delay) && m_after > Clock::now()) return;
-        if (m_stage == Stage::Preparing || m_stage == Stage::Opening || m_stage == Stage::Buffered) return;
+        if (m_stage == Stage::Preparing || m_stage == Stage::Downloading || m_stage == Stage::Opening || m_stage == Stage::Buffered) return;
         seek(position);
     }
     bool ready() const { return m_stage == Stage::Ready; }
@@ -914,7 +1000,7 @@ public:
     bool failed() const { return m_stage == Stage::Failed; }
     bool quietLoading() const {
         return !m_recoveries && Clock::now() < m_noticeAt &&
-            (m_stage == Stage::Selected || m_stage == Stage::Preparing || m_stage == Stage::Opening);
+            (m_stage == Stage::Selected || m_stage == Stage::Preparing || m_stage == Stage::Downloading || m_stage == Stage::Opening);
     }
     bool matches(std::string const& key) const { return !key.empty() && key == m_key; }
     bool takeRoomRefresh() { return std::exchange(m_roomRefresh,false); }
@@ -928,6 +1014,8 @@ public:
             auto seconds = std::chrono::ceil<std::chrono::seconds>(m_after-Clock::now()).count();
             return fmt::format("{} ({} s)",m_notice,seconds);
         }
+        if (m_stage==Stage::Downloading && m_file && m_file->received.load())
+            return fmt::format("Descargando el audio completo... {}%",100*m_file->received.load()/m_file->size);
         return m_notice;
     }
     void apply(bool playing) { m_output.set(sceneVolume(),!playing); }
@@ -938,15 +1026,28 @@ public:
                 finish(true);
             } else prepare(shared ? alignPosition : m_from,shared);
         }
+        if (m_stage==Stage::Downloading && m_file) {
+            auto state=m_file->status.load();
+            if (state==mr::CompleteAudio::Status::Ready) {
+                if (!m_output.network(mr::local::utf8(m_file->path))) { fileFailed(shared); return; }
+                m_stage=Stage::Opening;
+                m_after=Clock::now()+std::chrono::seconds(5);
+            } else if (state==mr::CompleteAudio::Status::Failed || m_after<=Clock::now()) { fileFailed(shared); return; }
+        }
         if (m_stage == Stage::Opening) {
             switch (m_output.pollOpen()) {
                 case Player::Opening::Ready:
+                    if (m_file) {
+                        auto target=shared ? alignPosition : m_from;
+                        if (target) m_output.synchronize(target,true);
+                        m_lastPosition=target;
+                    }
                     m_stage = Stage::Ready; m_playSince = Clock::now(); m_notice.clear();
                     break;
                 case Player::Opening::Pending:
-                    if (m_after <= Clock::now()) fallback(shared);
+                    if (m_after <= Clock::now()) { if (m_file) fileFailed(shared); else fallback(shared); }
                     break;
-                default: fallback(shared); break;
+                default: if (m_file) fileFailed(shared); else fallback(shared); break;
             }
         }
         if (m_stage != Stage::Ready) return;
@@ -962,7 +1063,7 @@ public:
         if (m_output.active()) {
             m_lastPosition = std::max(m_lastPosition,m_base+m_output.position());
             if (m_lastPosition > m_base+20'000 && Clock::now()-m_playSince > std::chrono::seconds(20)) m_recoveries = 0;
-            if (m_output.starving()) {
+            if (!m_file && m_output.starving()) {
                 if (m_starvingSince == Clock::time_point{}) m_starvingSince = Clock::now();
                 if (Clock::now()-m_starvingSince > std::chrono::seconds(10))
                     reconnect("El audio perdio la conexion. Puedes reintentar.",4,shared);
@@ -971,7 +1072,8 @@ public:
             if (Clock::now()-m_playSince < std::chrono::seconds(2)) return;
             const auto tolerance = std::clamp(m_duration/12,750u,8000u);
             const bool roomAtEnd = shared && m_duration && alignPosition+1000 >= m_duration;
-            const bool early = m_duration && m_lastPosition+tolerance < m_duration;
+            const auto length=m_file && m_output.duration()?m_output.duration():m_duration;
+            const bool early = length && m_lastPosition+tolerance < length;
             if (!roomAtEnd && (early || (m_relay && m_relay->interrupted())))
                 reconnect("No se pudo recuperar el audio. Puedes reintentar.",4,shared);
             else finish(shared);
@@ -1204,7 +1306,8 @@ class PersonalSession : public CCNode {
     size_t m_index = 0;
     bool m_paused = false, m_restoreOnMenu = false;
     unsigned m_savedPosition = 0;
-    Clock::time_point m_checkpointAt {};
+    Clock::time_point m_checkpointAt {},m_failedSince {};
+    unsigned m_skippedFailures=0;
     std::string m_listId;
     unsigned m_listRevision = 0;
     std::mt19937 m_shuffle {std::random_device{}()};
@@ -1247,6 +1350,7 @@ class PersonalSession : public CCNode {
         m_restoreOnMenu = false;
         m_index = index;
         m_paused = paused;
+        m_failedSince={};
         personalSelected = true;
         RoomSession::getInstance().leave();
         const auto size = duration();
@@ -1331,10 +1435,12 @@ public:
         m_restoreOnMenu = false;
         m_audio.reset();
         m_upcoming.reset();
+        m_skippedFailures=0;
         personalSelected = false;
         if (!m_queue.empty()) checkpoint();
         LocalMusic::get().apply();
     }
+    void releaseAudio() { m_audio.reset(); m_upcoming.reset(); }
     bool enqueue(std::vector<matjson::Value> tracks, bool replace, bool playlist = false) {
         if (tracks.empty() || token.empty()) return false;
         for (auto& item : tracks) item = mr::save::track(item);
@@ -1382,6 +1488,20 @@ public:
         checkpoint();
     }
     void select(size_t index) { choose(index); }
+    bool reorder(size_t from,size_t to) {
+        syncPlaylist();
+        if (auto list=shelf().active()) {
+            if (list->shuffle || !shelf().move(list->id,from,to)) return false;
+            syncPlaylist();
+        } else {
+            if (!mr::order::move(m_queue,from,to)) return false;
+            m_index=mr::order::relocated(m_index,from,to);
+            saveQueue();
+        }
+        m_upcoming.reset();
+        checkpoint();
+        return true;
+    }
     void next() {
         if (m_queue.empty()) return;
         if (m_index+1 < m_queue.size()) choose(m_index+1);
@@ -1429,12 +1549,155 @@ public:
         const auto allowed = audible(sceneAudio);
         m_audio.tick(!m_paused,allowed,0,false);
         if (m_audio.ended() && (m_index+1<m_queue.size() || loop)) { next(); return; }
+        if (m_audio.ready()) { m_failedSince={}; m_skippedFailures=0; }
+        else if (m_audio.failed() && !m_paused && allowed && m_queue.size()>1 && (m_index+1<m_queue.size() || loop)) {
+            auto now=Clock::now();
+            if (m_failedSince==Clock::time_point{}) m_failedSince=now;
+            if (m_skippedFailures<std::min<size_t>(3,m_queue.size()-1) && now-m_failedSince>std::chrono::seconds(6)) {
+                ++m_skippedFailures;
+                next();
+                return;
+            }
+        }
         if (m_checkpointAt <= Clock::now()) checkpoint();
         const auto following = m_index+1 < m_queue.size() ? m_index+1 : loop ? 0 : m_queue.size();
         auto nextKey = following < m_queue.size() ? stringAt(m_queue[following],"key") : std::string();
         if (nextKey == stringAt(track(),"key")) nextKey.clear();
         m_upcoming.consider("/personal/audio/prefetch",std::move(nextKey),
             !m_paused && allowed && m_audio.ready() && warmupWindow(m_audio.position(),duration()));
+    }
+};
+
+std::string supportedPastedLink(std::string text) {
+    constexpr std::array<std::string_view,9> hosts{
+        "https://youtube.com/", "https://www.youtube.com/", "https://m.youtube.com/",
+        "https://music.youtube.com/", "https://youtu.be/", "https://open.spotify.com/",
+        "https://soundcloud.com/", "https://www.soundcloud.com/", "https://on.soundcloud.com/",
+    };
+    auto first=text.find_first_not_of(" \r\n\t"), last=text.find_last_not_of(" \r\n\t");
+    if (first==std::string::npos || last-first+1>500) return {};
+    text=text.substr(first,last-first+1);
+    if (std::ranges::none_of(hosts,[&](auto prefix) { return text.starts_with(prefix); }) ||
+        text.find_first_of(" \r\n\t")!=std::string::npos) return {};
+    return text;
+}
+
+class LinkImport final : public CCNode {
+    enum class Phase { Idle, Opening, Waiting, Resolving };
+    Phase m_phase=Phase::Idle;
+    std::string m_code,m_token,m_list,m_room,m_message;
+    bool m_playlist=false, m_pending=false;
+    unsigned m_generation=0;
+    Clock::time_point m_until {},m_pollAt {},m_noticeTo {};
+
+    bool current(unsigned generation) const { return generation==m_generation && token==m_token; }
+    void end(std::string status) {
+        m_phase=Phase::Idle; m_pending=false; m_code.clear();
+        m_message=std::move(status);
+        m_noticeTo=Clock::now()+std::chrono::seconds(13);
+    }
+    void resolve(std::string url,std::string provider) {
+        m_phase=Phase::Resolving;
+        m_message=m_playlist?"Importando las pistas...":"Buscando el audio del enlace...";
+        if (!m_room.empty()) {
+            auto body=matjson::Value::object();
+            body["action"]="add"; body["query"]=std::move(url);
+            post("/rooms/"+m_room+"/control",std::move(body),true,[this,generation=m_generation](web::WebResponse reply) {
+                if (!current(generation)) return;
+                auto data=reply.json().unwrapOrDefault();
+                end(reply.ok()?"Cancion encolada en la sala.":responseError(reply,data));
+            },45);
+            return;
+        }
+        getWithParams("/search",true,55,{{"q",std::move(url)},{"source",std::move(provider)},{"playlist",m_playlist?"1":"0"}},
+            [this,generation=m_generation](web::WebResponse reply) {
+                if (!current(generation)) return;
+                auto data=reply.json().unwrapOrDefault();
+                checkExpired(reply,m_token);
+                if (!reply.ok()) { end(responseError(reply,data)); return; }
+                auto tracks=valueAt(data,"tracks").asArray().unwrapOrDefault();
+                if (tracks.empty()) { end("No se encontraron pistas compatibles en ese enlace."); return; }
+                if (!m_playlist) tracks.resize(1);
+                auto notice=[](size_t n) { return n==1?std::string("Cancion importada."):fmt::format("{} pistas importadas.",n); };
+                if (!m_list.empty()) {
+                    auto& shelf=mr::lists::Shelf::get(false);
+                    if (!shelf.find(m_list)) { end("Esa playlist ya no existe. Elige otra."); return; }
+                    auto added=shelf.add(m_list,tracks);
+                    end(added?notice(added):"La lista esta llena o ya tiene esas pistas.");
+                } else {
+                    auto count=tracks.size();
+                    auto omitted=data.get<int64_t>("omitted").unwrapOrDefault();
+                    if (PersonalSession::getInstance().enqueue(std::move(tracks),false,m_playlist))
+                        end(notice(count)+(omitted?fmt::format(" {} no compatibles.",omitted):""));
+                    else end("No se pudo importar a la cola. Comprueba el limite de 500 pistas.");
+                }
+            });
+    }
+public:
+    static LinkImport& get() {
+        static auto* item=[] {
+            auto node=new LinkImport();
+            node->init();
+            node->schedule(schedule_selector(LinkImport::tick),.5f);
+            CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
+            return node;
+        }();
+        return *item;
+    }
+    std::string notice() const { return m_phase!=Phase::Idle || Clock::now()<m_noticeTo ? m_message : std::string(); }
+    void open(bool playlist,std::string list,std::string room,std::string pasted) {
+        ++m_generation; m_pending=false; m_code.clear();
+        if (token.empty()) { end("Vincula Discord primero."); return; }
+        m_token=token; m_playlist=playlist; m_list=std::move(list); m_room=std::move(room);
+        m_phase=Phase::Opening; m_message="Abriendo el formulario en tu navegador...";
+        const auto kind=playlist?"playlist":"track";
+        auto body=matjson::Value::object(); body["kind"]=kind;
+        post("/imports",std::move(body),true,[this,generation=m_generation,kind,pasted=std::move(pasted)](web::WebResponse reply) {
+            if (!current(generation)) return;
+            auto data=reply.json().unwrapOrDefault();
+            if (!reply.ok()) {
+                checkExpired(reply,m_token);
+                if (reply.code()==404) {
+                    auto saved=supportedPastedLink(pasted);
+                    if (saved.empty()) saved=supportedPastedLink(geode::utils::clipboard::read());
+                    if (!saved.empty()) { resolve(std::move(saved),"all"); return; }
+                }
+                end(reply.code()==404?"Actualiza el puente de Music Rooms para abrir el navegador.":responseError(reply,data));
+                return;
+            }
+            m_code=stringAt(data,"code");
+            if (!mr::device::valid(m_code)) { end("No se pudo abrir un formulario de importacion."); return; }
+            m_phase=Phase::Waiting;
+            m_until=Clock::now()+std::chrono::seconds(240);
+            m_pollAt=Clock::now()+std::chrono::seconds(2);
+            m_message="Pega el enlace en el navegador y vuelve al juego.";
+            web::openLinkInBrowser(std::string("https://edgabot.akiomae.xyz/music-rooms-geode/import#")+kind+"."+m_code);
+        },12);
+    }
+    void tick(float) {
+        if (m_phase==Phase::Idle) return;
+        if (token!=m_token) { ++m_generation; end("Vincula tu cuenta para importar enlaces."); return; }
+        if (m_phase!=Phase::Waiting) return;
+        auto now=Clock::now();
+        if (now>=m_until) { ++m_generation; end("El formulario caduco. Abre uno nuevo."); return; }
+        if (m_pending || now<m_pollAt) return;
+        m_pending=true; m_pollAt=now+std::chrono::seconds(3);
+        auto body=matjson::Value::object(); body["code"]=m_code;
+        post("/imports/claim",std::move(body),true,[this,generation=m_generation](web::WebResponse reply) {
+            if (!current(generation)) return;
+            m_pending=false;
+            auto data=reply.json().unwrapOrDefault();
+            if (reply.code()==202) return;
+            if (!reply.ok()) {
+                checkExpired(reply,m_token);
+                if (transientAudioResponse(reply.code())) m_pollAt=Clock::now()+std::chrono::seconds(std::max(5,retrySeconds(reply,data)));
+                else end(responseError(reply,data));
+                return;
+            }
+            auto url=stringAt(data,"url");
+            if (!url.starts_with("https://") || url.size()>500) { end("No se recibio un enlace valido."); return; }
+            resolve(std::move(url),stringAt(data,"provider"));
+        },11);
     }
 };
 
@@ -1507,6 +1770,7 @@ public:
 class Panel final : public Popup {
     enum class Mode { Local, Personal, Rooms };
     inline static Panel* opened = nullptr;
+    inline static bool localPickerOpen = false;
     static constexpr float W = 506.f, H = 288.f;
     static constexpr std::array<std::string_view,4> providers = {"all","youtube","soundcloud","spotify"};
     using Clock = std::chrono::steady_clock;
@@ -1520,13 +1784,15 @@ class Panel final : public Popup {
     CCSprite *cover = nullptr, *banner = nullptr, *avatar = nullptr, *playGlyph = nullptr, *pauseGlyph = nullptr, *repeatIcon = nullptr,
         *nowHeart = nullptr,*nowLiked = nullptr;
     std::array<CCSprite*,3> resultGlyph {},itemHeart {},itemLiked {};
+    std::array<CCSprite*,4> queueGrip {};
     std::array<CCMenuItemSpriteExtra*,3> modeBtn {}, resultBtn {}, appendBtn {},itemFavorite {};
     std::array<CCMenuItemSpriteExtra*,4> sourceBtn {}, queueBtn {};
     std::array<CCLabelBMFont*,3> rowTitle {}, rowMeta {};
     std::array<CCLabelBMFont*,4> queueRow {}, queueMeta {}, queueIndex {};
     CCMenuItemSpriteExtra *importBtn = nullptr, *copyBtn = nullptr, *leaveBtn = nullptr, *libraryBtn = nullptr,
         *ncsBtn = nullptr, *idBtn = nullptr, *loopBtn = nullptr, *retryBtn = nullptr, *backBtn = nullptr, *roomAddBtn = nullptr,
-        *resumeBtn = nullptr,*playlistsBtn = nullptr,*favoriteBtn = nullptr,*finishAddingBtn = nullptr;
+        *resumeBtn = nullptr,*playlistsBtn = nullptr,*favoriteBtn = nullptr,*finishAddingBtn = nullptr,
+        *trackLinkBtn = nullptr,*roomLinkBtn = nullptr,*localFilesBtn = nullptr,*localFolderBtn = nullptr;
     mr::ui::QuickSettings* quickSettings = nullptr;
     mr::ui::PlaylistPane* playlistPane = nullptr;
     bool paneLocal = true;
@@ -1552,6 +1818,15 @@ class Panel final : public Popup {
         return "EdgaBot";
     }
     static void visible(CCMenuItemSpriteExtra* node, bool show) { node->setVisible(show); node->setEnabled(show); }
+    size_t sortableQueueSize() const {
+        if (mode==Mode::Local) {
+            auto list=mr::lists::Shelf::get(true).active();
+            return list?list->tracks.size():0;
+        }
+        if (mode!=Mode::Personal) return 0;
+        auto list=mr::lists::Shelf::get(false).active();
+        return list && list->shuffle ? 0 : PersonalSession::getInstance().queue().size();
+    }
     CCMenuItemSpriteExtra* button(std::string const& text, float x, float y, float w, float h, SEL_MenuHandler handler,
         std::string_view icon = {}, bool quiet = false, int tag = 0) {
         auto item = CCMenuItemSpriteExtra::create(mr::skin::button(text, w, h, false, icon, quiet), this, handler);
@@ -1641,7 +1916,11 @@ class Panel final : public Popup {
         put(profileDetail, token.empty() ? "Biblioteca en linea" : username.empty() ? "Cuenta vinculada" : "@"+username,79,.42f,26);
         loadAvatar(token.empty() ? "" : stringAt(discordProfile,"avatar"));
         for (size_t i = 0; i < sourceBtn.size(); ++i) visible(sourceBtn[i], mode == Mode::Personal);
-        visible(importBtn, mode == Mode::Personal);
+        visible(importBtn, mode == Mode::Personal && !codeVisible);
+        visible(trackLinkBtn, mode == Mode::Personal && !codeVisible);
+        visible(roomLinkBtn,mode==Mode::Rooms && roomSelected && !codeVisible);
+        visible(localFilesBtn,mode==Mode::Local && !codeVisible);
+        visible(localFolderBtn,mode==Mode::Local && !codeVisible);
         visible(roomAddBtn, mode == Mode::Rooms && roomSelected && !codeVisible);
         const bool showResume = mode == Mode::Rooms && !roomSelected && !codeVisible && shared.hasBookmark();
         visible(resumeBtn,showResume);
@@ -1671,7 +1950,7 @@ class Panel final : public Popup {
                 rounded(mainArt,17,205-25.f*i,2,11,1,accent);
             }
         }
-        if (mode == Mode::Personal) rounded(mainArt,113.f + 48.f*provider,190,46,17,7,0x3c2b56);
+        if (mode == Mode::Personal) rounded(mainArt,113.f + 44.f*provider,190,42,17,7,0x3c2b56);
         if (mode == Mode::Personal && !codeVisible) rounded(mainArt,17,104,76,18,5,secondary);
 
         put(section, codeVisible ? "VINCULA TU CUENTA" : searchView ? mode == Mode::Rooms ? "SALAS PUBLICAS" : "RESULTADOS" : "SONANDO AHORA",193,.48f,34);
@@ -1722,14 +2001,16 @@ class Panel final : public Popup {
         size_t count = mode == Mode::Personal ? list.size() : mode == Mode::Rooms ? roomQueue.size() : active ? active->tracks.size() : local.size();
         if (queuePage*4 >= count) queuePage = 0;
         put(queueTitle, active ? active->name : mode == Mode::Local ? "Tu biblioteca" : "Cola de musica",110,.65f,20);
-        put(queueCount, count ? fmt::format("{} pistas",count) : "Sin pistas en la cola",105,.43f,28);
+        const bool dragQueue=sortableQueueSize()>1;
+        put(queueCount, count ? fmt::format("{} pistas{}",count,dragQueue?" / arrastra":"") : "Sin pistas en la cola",105,.43f,28);
         put(queuePageText,count ? fmt::format("{} / {}",queuePage+1,(count+3)/4) : "-",37,.42f,14);
         for(size_t i=0; i<4; ++i) {
             const auto idx = queuePage*4+i;
             const bool show = idx < count;
             auto real = mode == Mode::Personal && personalSelected && idx == personal.index();
             visible(queueBtn[i], show && (mode != Mode::Rooms));
-            queueRow[i]->setVisible(show); queueMeta[i]->setVisible(show); queueIndex[i]->setVisible(show);
+            queueRow[i]->setVisible(show); queueMeta[i]->setVisible(show); queueIndex[i]->setVisible(show && !dragQueue);
+            if (queueGrip[i]) queueGrip[i]->setVisible(show && dragQueue);
             if (!show) continue;
             auto song = mode == Mode::Personal ? list[idx] : mode == Mode::Rooms ? roomQueue[idx] : active ? active->tracks[idx] : matjson::Value();
             if (mode==Mode::Local && active && !onlineAudio()) real=stringAt(song,"key")==playingKey;
@@ -1745,6 +2026,7 @@ class Panel final : public Popup {
 
         const auto status = roomSelected || mode == Mode::Rooms ? shared.status() : personalSelected ? personal.status() : library.status();
         std::string line = !message.empty() ? message : status;
+        if (mode!=Mode::Local) if (auto browser=LinkImport::get().notice(); !browser.empty()) line=std::move(browser);
         if (line.empty()) line = !identityStatus.empty() ? identityStatus : searchView && !results() ? "No hay resultados disponibles." : "Escucha y organiza tu musica.";
         put(notice,line,192,.45f,87);
         notice->setColor(rgb((roomSelected && shared.audioError()) || (personalSelected && personal.failed()) ? 0xe8ba8e : dim));
@@ -1767,6 +2049,8 @@ class Panel final : public Popup {
     void filterLocal() {
         auto& downloaded=LocalCatalog::get();
         local=downloaded.items();
+        auto const& fromPC=downloaded.files();
+        local.insert(local.end(),fromPC.begin(),fromPC.end());
         catalogRevision=downloaded.revision();
         std::erase_if(local,[&](Clip const& song) {
             return !localFilter.empty() && lower(song.title+" "+song.artist+" "+std::to_string(song.songId)).find(localFilter) == std::string::npos;
@@ -2060,11 +2344,97 @@ class Panel final : public Popup {
         message = local.empty() ? "Sin coincidencias entre las canciones descargadas." : "";
         redraw(0);
     }
-    void onImport(CCObject*) { find(true); }
+    void startBrowserImport(bool playlist) {
+        auto destination=listTarget;
+        if (mode==Mode::Personal && destination.empty()) if (auto selected=store().active()) destination=selected->id;
+        std::string room=mode==Mode::Rooms && roomSelected?RoomSession::getInstance().roomId:std::string();
+        if (mode==Mode::Rooms && room.empty()) return;
+        message.clear();
+        mr::compat::blur(input);
+        LinkImport::get().open(playlist,std::move(destination),std::move(room),input->getString());
+        redraw(0);
+    }
+    void onImport(CCObject*) { startBrowserImport(true); }
+    void onTrackLink(CCObject*) { startBrowserImport(false); }
+    static void finishLocalImport(std::string destiny,std::string name,mr::local::ImportScan result) {
+        localPickerOpen=false;
+        auto& shelf=mr::lists::Shelf::get(true);
+        auto tracks=LocalCatalog::get().import(result.files);
+        std::string feedback;
+        size_t inserted=0;
+        if (tracks.empty()) {
+            feedback=result.files.empty()?"No se encontraron archivos de audio compatibles.":"La biblioteca de archivos del PC esta llena.";
+        } else {
+            if (destiny.empty()) {
+                name=mr::lists::cleanName(std::move(name));
+                if (name.empty()) name="Archivos de mi PC";
+                auto base=mr::save::limit(name,92);
+                for (size_t i=0;i<mr::lists::maxLists && destiny.empty();++i)
+                    destiny=shelf.create(i ? fmt::format("{} ({})",base,i+1):base);
+            }
+            inserted=destiny.empty()?0:shelf.add(destiny,tracks);
+            feedback=inserted ? fmt::format("{} archivos anadidos.{}",inserted,(inserted<tracks.size() || result.limited)?" Se alcanzo un limite.":"") :
+                "Archivos en biblioteca. No se anadieron pistas nuevas a la lista.";
+        }
+        if (opened && opened->mode==Mode::Local) {
+            opened->filterLocal();
+            if (inserted && !destiny.empty()) {
+                opened->showPlaylists(destiny);
+                if (opened->playlistPane) opened->playlistPane->inform(feedback);
+            } else opened->message=std::move(feedback);
+            opened->redraw(0);
+        }
+    }
+    void queueLocalImport(std::vector<std::filesystem::path> selected,bool folders,std::string destination) {
+        if (selected.empty()) {
+            localPickerOpen=false;
+            message.clear();
+            if (!closed) redraw(0);
+            return;
+        }
+        auto name=folders?mr::local::utf8(selected.front().lexically_normal().filename()):std::string("Archivos de mi PC");
+        auto& worker=mr::local::Worker::get();
+        worker.queue(mr::local::Worker::Import,[paths=std::move(selected),folders,destination=std::move(destination),name=std::move(name)]() mutable {
+            mr::local::ImportScan scanned;
+            try { scanned=mr::local::scanAudio(paths,folders,mr::save::queueLimit,[]{return mr::local::Worker::get().stopping();}); } catch (...) {}
+            if (mr::local::Worker::get().stopping()) return;
+            Loader::get()->queueInMainThread([destination=std::move(destination),name=std::move(name),scanned=std::move(scanned)]() mutable {
+                finishLocalImport(std::move(destination),std::move(name),std::move(scanned));
+            });
+        });
+        message="Leyendo los archivos seleccionados...";
+    }
+    void pickLocal(bool folder) {
+        if (localPickerOpen) { message="Ya hay una seleccion de audio abierta."; redraw(0); return; }
+        localPickerOpen=true;
+        mr::compat::blur(input);
+        auto destination=listTarget;
+        if (destination.empty()) if (auto active=store().active()) destination=active->id;
+        message=folder?"Elige una carpeta de audio en Windows.":"Elige archivos de audio en Windows.";
+        using namespace geode::utils::file;
+        FilePickOptions options;
+        if (folder) {
+            async::spawn(pick(PickMode::OpenFolder,std::move(options)),[self=Ref(this),destination=std::move(destination)](PickResult result) {
+                std::vector<std::filesystem::path> paths;
+                if (result.isOk()) if (auto selected=std::move(result).unwrap()) paths.push_back(mr::compat::nativePath(*selected));
+                self->queueLocalImport(std::move(paths),true,destination);
+            });
+        } else {
+            options.filters.push_back({"Audio: MP3, FLAC, OGG, WAV y AIFF",{"*.mp3","*.flac","*.ogg","*.wav","*.aiff","*.aif"}});
+            async::spawn(pickMany(std::move(options)),[self=Ref(this),destination=std::move(destination)](PickManyResult result) {
+                std::vector<std::filesystem::path> paths;
+                if (result.isOk()) for (auto const& file : std::move(result).unwrap()) paths.push_back(mr::compat::nativePath(file));
+                self->queueLocalImport(std::move(paths),false,destination);
+            });
+        }
+        redraw(0);
+    }
+    void onLocalFiles(CCObject*) { pickLocal(false); }
+    void onLocalFolder(CCObject*) { pickLocal(true); }
     void onRoomAdd(CCObject*) {
         auto query = input->getString();
         if (token.empty()) message = "Vincula Discord para encolar en la sala.";
-        else if (query.size() < 2) message = "Escribe el titulo o pega un enlace para encolar.";
+        else if (query.size() < 2) message = "Escribe el titulo o pulsa Enlace.";
         else if (roomSelected) {
             message.clear(); browsing = false;
             RoomSession::getInstance().control("add", query);
@@ -2274,11 +2644,15 @@ public:
         modeBtn[0] = button("Local",55,211,78,22,menu_selector(Panel::onMode),"music",true,0);
         modeBtn[1] = button("Personal",55,186,78,22,menu_selector(Panel::onMode),"headphones",true,1);
         modeBtn[2] = button("Salas publicas",55,161,78,22,menu_selector(Panel::onMode),"rooms",true,2);
-        importBtn = button("Importar",332,198,48,17,menu_selector(Panel::onImport));
-        roomAddBtn = button("Encolar en sala",317,198,78,17,menu_selector(Panel::onRoomAdd),"plus");
+        importBtn = button("Playlist",343,198,35,17,menu_selector(Panel::onImport));
+        trackLinkBtn = button("Enlace",307,198,35,17,menu_selector(Panel::onTrackLink));
+        roomLinkBtn = button("Enlace",343,198,35,17,menu_selector(Panel::onTrackLink));
+        roomAddBtn = button("Encolar en sala",278,198,83,17,menu_selector(Panel::onRoomAdd),"plus");
+        localFilesBtn = button("Archivos",157,198,82,17,menu_selector(Panel::onLocalFiles),"plus");
+        localFolderBtn = button("Carpeta",247,198,82,17,menu_selector(Panel::onLocalFolder),"list");
         std::array<std::string,4> sources = {"Todos","YouTube","SoundCloud","Spotify"};
         for (size_t i=0; i<sources.size(); ++i)
-            sourceBtn[i] = button(sources[i],136.f+i*48.f,198,47,17,menu_selector(Panel::onSource),{},true,static_cast<int>(i));
+            sourceBtn[i] = button(sources[i],134.f+i*44.f,198,42,17,menu_selector(Panel::onSource),{},true,static_cast<int>(i));
         linkBtn = button("Vincular",55,108,75,19,menu_selector(Panel::launchPair));
         copyBtn = button("Copiar codigo",55,86,75,19,menu_selector(Panel::copy));
         libraryBtn = button("Biblioteca",55,114,76,17,menu_selector(Panel::onLibrary),{},true);
@@ -2307,12 +2681,24 @@ public:
         for (int i=0; i<4; ++i) {
             auto y = 187.f - 27.f*i;
             queueIndex[i] = label(m_mainLayer," ",380,y,.42f,dim);
+            queueGrip[i] = glyph(m_mainLayer,"list",380,y,9,accent);
             queueRow[i] = label(m_mainLayer," ",391,y+4,.53f,text,true);
             queueMeta[i] = label(m_mainLayer," ",391,y-5,.42f,dim,true);
-            queueBtn[i] = button("",430,y,120,23,menu_selector(Panel::onQueue),{},true,i);
+            queueBtn[i] = button("",439,y,102,23,menu_selector(Panel::onQueue),{},true,i);
         }
         button("",395,76,20,15,menu_selector(Panel::onQueuePage),"prev",false,0);
         button("",465,76,20,15,menu_selector(Panel::onQueuePage),"next",false,1);
+        if (auto drag=mr::ui::OrderDrag::create({371,119,187,27,11,395,465,76,4},{
+            [this] { return !closed && m_buttonMenu->isVisible() && (code.empty() || !token.empty()) && sortableQueueSize()>1; },
+            [this] { return queuePage*4; },
+            [this] { return sortableQueueSize(); },
+            [this](int direction) { if (direction>0) ++queuePage; else if (queuePage) --queuePage; redraw(0); },
+            [this](size_t from,size_t to) {
+                auto selected=mode==Mode::Local?store().active():nullptr;
+                const auto moved=selected ? store().move(selected->id,from,to) : PersonalSession::getInstance().reorder(from,to);
+                if (moved) { message="Orden guardado."; redraw(0); }
+            }
+        })) m_mainLayer->addChild(drag,90);
         button("Anterior",202,43,57,19,menu_selector(Panel::onPrevious),"back",true);
         auto playbackButton = button("",250,43,28,27,menu_selector(Panel::onPlayPause),{},true);
         playGlyph = buttonGlyph(playbackButton,"play",16,surface);
@@ -2607,6 +2993,9 @@ $on_game(Loaded) {
 $on_game(Exiting) {
     PersonalSession::getInstance().checkpoint();
     if (Mod::get()->saveData().isErr()) log::warn("Could not save Music Rooms playback state.");
+    PersonalSession::getInstance().releaseAudio();
+    RoomSession::getInstance().leave(false);
+    mr::CompleteAudio::get().stop();
     mr::local::Worker::get().stop();
 }
 
