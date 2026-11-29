@@ -8,10 +8,6 @@ namespace mr::local {
 inline constexpr int firstExternal = -1000;
 inline constexpr size_t externalLimit = 1800;
 inline constexpr bool externalId(int id) { return id <= firstExternal && id > firstExternal - static_cast<int>(externalLimit); }
-inline std::string utf8(std::filesystem::path const& path) {
-    auto value = path.u8string();
-    return {value.begin(),value.end()};
-}
 inline std::string pathKey(std::string value) {
 #ifdef _WIN32
     for (auto& ch : value) {
