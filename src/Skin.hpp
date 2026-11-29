@@ -1,0 +1,84 @@
+#pragma once
+#include <Geode/Geode.hpp>
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace mr::skin {
+using namespace geode::prelude;
+inline constexpr unsigned surface = 0x110e1b, side = 0x171222, card = 0x1e172b, border = 0x332843;
+inline constexpr unsigned accent = 0xb085ff, secondary = 0x262035, text = 0xf8f2ff, dim = 0xb4a8c6, mint = 0x84e9d2;
+inline ccColor4F rgba(unsigned hex, float a = 1.f) {
+    return { ((hex >> 16) & 255) / 255.f, ((hex >> 8) & 255) / 255.f, (hex & 255) / 255.f, a };
+}
+inline ccColor3B rgb(unsigned hex) {
+    return {static_cast<GLubyte>(hex >> 16), static_cast<GLubyte>(hex >> 8), static_cast<GLubyte>(hex)};
+}
+inline void rounded(CCDrawNode* node, float x, float y, float w, float h, float radius, unsigned fill, unsigned stroke = 0, float alpha = 1.f) {
+    if (w <= 0 || h <= 0) return;
+    auto r = std::min({radius, w/2.f, h/2.f});
+    CCPoint centers[] = {{x + w-r, y+r}, {x+w-r, y+h-r}, {x+r, y+h-r}, {x+r, y+r}};
+    std::vector<CCPoint> points;
+    points.reserve(28);
+    for (int q = 0; q < 4; ++q) for (int step = 0; step <= 6; ++step) {
+        const auto t = ((q - 1) + step / 6.f) * std::numbers::pi_v<float> / 2.f;
+        points.emplace_back(centers[q].x + std::cos(t)*r, centers[q].y + std::sin(t)*r);
+    }
+    node->drawPolygon(points.data(), static_cast<unsigned>(points.size()), rgba(fill, alpha),
+        stroke ? .55f : 0.f, rgba(stroke, stroke ? .95f : 0.f));
+}
+inline CCLabelBMFont* label(CCNode* root, std::string const& value, float x, float y, float scale,
+    unsigned color = text, bool left = false, float maxWidth = 0.f) {
+    auto word = CCLabelBMFont::create(value.c_str(), "chatFont.fnt");
+    if (left) word->setAnchorPoint({0.f, .5f});
+    word->setColor(rgb(color));
+    word->setPosition({x,y});
+    if (maxWidth > 0) word->limitLabelWidth(maxWidth, scale, scale*.55f);
+    else word->setScale(scale);
+    root->addChild(word);
+    return word;
+}
+inline CCSprite* brand(CCNode* parent, float x, float y, float size) {
+    auto sprite = CCSprite::create("mr-brand.png"_spr);
+    if (sprite) {
+        sprite->setScale(size / std::max(sprite->getContentWidth(), sprite->getContentHeight()));
+        sprite->setPosition({x,y});
+        parent->addChild(sprite);
+    }
+    return sprite;
+}
+inline CCSprite* glyph(CCNode* parent, std::string_view name, float x, float y, float size, unsigned color = text) {
+    auto file = fmt::format("{}/mr-ui-{}.png", Mod::get()->getID(), name);
+    auto sprite = CCSprite::create(file.c_str());
+    if (!sprite) sprite = CCSprite::create("mr-brand.png"_spr);
+    if (!sprite) return nullptr;
+    sprite->setScale(size / std::max(sprite->getContentWidth(), sprite->getContentHeight()));
+    sprite->setColor(rgb(color));
+    sprite->setPosition({x,y});
+    parent->addChild(sprite);
+    return sprite;
+}
+inline CCNode* button(std::string const& title, float w, float h, bool primary = false, std::string_view glyph = {}, bool quiet = false) {
+    auto node = CCNode::create();
+    node->setContentSize({w,h});
+    auto shape = CCDrawNode::create();
+    if (!quiet) rounded(shape, 0, 0, w, h, 5.5f, primary ? accent : secondary);
+    node->addChild(shape);
+    const auto foreground = primary ? surface : text;
+    if (!glyph.empty()) mr::skin::glyph(node, glyph, title.empty() ? w*.5f : 13.f, h*.5f, title.empty() ? 13.f : 11.f, foreground);
+    if (!title.empty()) label(node, title, glyph.empty() ? w*.5f : 23.f, h*.5f, .47f, foreground, !glyph.empty(), w-(glyph.empty() ? 8.f : 26.f));
+    return node;
+}
+inline CCNode* launcher(float size = 31.f) {
+    auto root = CCNode::create();
+    auto shape = CCDrawNode::create();
+    root->setContentSize({size,size});
+    rounded(shape,0,0,size,size,8,0x241a36,0x604a7d);
+    root->addChild(shape);
+    brand(root,size/2,size/2,size-3);
+    return root;
+}
+} // namespace mr::skin

@@ -1,0 +1,23 @@
+{
+  "geode": "6.1.0",
+  "gd": { "win": "2.2091" },
+  "id": "akiomae.music-rooms",
+  "name": "Music Rooms",
+  "version": "v1.0.1",
+  "developer": "Akiomae",
+  "description": "Geometry Dash's offline library, personal listening, and EdgaBot Music Rooms.",
+  "links": {
+    "source": "https://github.com/Edgajuman/music-rooms-geode-source",
+    "homepage": "https://edgabot.akiomae.xyz/music_rooms"
+  },
+  "tags": ["music", "interface"],
+  "dependencies": { "geode.node-ids": ">=v1.23.3" },
+  "resources": { "files": ["resources/mr-brand.png", "resources/mr-ui-*.png"] },
+  "settings": {
+    "toggle-player": { "type": "keybind", "name": "Abrir o cerrar Music Rooms", "default": "F8" },
+    "shuffle-menu": { "type": "bool", "name": "Mezclar musica del menu", "default": true,
+      "description": "Reproduce al azar las canciones descargadas registradas por Geometry Dash, incluso sin conexion." },
+    "include-builtins": { "type": "bool", "name": "Incluir canciones oficiales", "default": true },
+    "menu-volume": { "type": "int", "name": "Volumen de Music Rooms (%)", "min": 0, "max": 100, "default": 65 }
+  }
+}

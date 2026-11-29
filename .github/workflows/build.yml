@@ -1,0 +1,27 @@
+name: Build Music Rooms for Geode
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geode-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 · GD 2.2091
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: geode-sdk/build-geode-mod-docker@2d9a2955ddce550536a8f17aab8900ab7e088926 # v1
+        with:
+          target: win
+          sdk: given
+          upload: true

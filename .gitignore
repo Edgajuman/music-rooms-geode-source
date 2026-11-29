@@ -1,0 +1,9 @@
+/build*/
+/.geode/
+/.vs/
+/.idea/
+/out/
+/.env*
+*.geode
+*.dll
+*.pdb
