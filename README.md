@@ -12,4 +12,8 @@ Click the Music Rooms icon or press **F8** to open the player. Hover over the ic
 
 Your personal queue and playhead are saved when you close the game. If you were listening in a public room, the player offers to reconnect at its current position. In **Quick Settings**, you can change the pause volume, turn on music in the editor, or disable the hover player and audio fades.
 
+**Playlists and favorites** are saved on this computer, separately for Local and Personal. Open **Playlists** to create, rename, or play a list. Choose **Add** to search and save songs, or tap the heart on a song to add it to Favorites. A selected list keeps its order, shuffle and loop settings when the game closes.
+
+Local songs can display embedded MP3 art or a matching PNG/JPEG placed next to the audio (for example, `12345.png`, `12345-cover.jpg`, or `12345-banner.png`). Only songs already available to the game are included in the local player.
+
 [Download Music Rooms](https://github.com/Edgajuman/music-rooms-geode-source/releases/latest) · [Report a problem](https://github.com/Edgajuman/music-rooms-geode-source/issues) · [Credits](CREDITS.md)

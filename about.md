@@ -8,6 +8,8 @@ Give Geometry Dash a soundtrack of your own. Rediscover your downloaded songs, b
 - **Personal player:** Link Discord to search for music, queue tracks from YouTube, SoundCloud, and Spotify links, and import public YouTube and Spotify playlists.
 - **Public rooms:** Drop into a room and pick up the song where everyone else is. Close the player whenever you like and keep listening.
 
+Make named **Playlists** in Local and Personal mode. Choose shuffle or ordered playback, set loop per list, or tap the heart to build a separate **Favorites** list. Your active list stays selected when you reopen the game.
+
 Click the Music Rooms icon or press **F8** to open the full player. Hover over the icon for cover art and quick playback controls. Your personal queue picks up where you left it, and you can return to your last public room.
 
 Use **Quick Settings** to choose a pause-screen volume or play music in the editor. The mod fades out when you start playing a level.

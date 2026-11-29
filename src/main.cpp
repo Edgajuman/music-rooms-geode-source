@@ -21,7 +21,10 @@
 #include "AudioRelay.hpp"
 #include "DeviceCredential.hpp"
 #include "DockLayout.hpp"
+#include "LocalMedia.hpp"
 #include "PlaybackSave.hpp"
+#include "PlaylistPane.hpp"
+#include "Playlists.hpp"
 #include "QuickSettings.hpp"
 #include "Skin.hpp"
 
@@ -39,6 +42,7 @@
 #include <random>
 #include <set>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -119,12 +123,12 @@ bool validFile(std::string const& path) {
     return !path.empty() && std::filesystem::is_regular_file(std::filesystem::u8path(path), error);
 }
 
-std::vector<Clip> downloadedCatalog() {
+std::vector<Clip> captureCatalog() {
     auto manager = MusicDownloadManager::sharedState();
     std::vector<Clip> entries;
     std::set<std::string> seen;
     auto add = [&](Clip clip) {
-        if (validFile(clip.path) && seen.insert(clip.path).second) entries.push_back(std::move(clip));
+        if (!clip.path.empty() && seen.insert(clip.path).second) entries.push_back(std::move(clip));
     };
     if (auto songs = manager->getDownloadedSongs()) {
         for (auto song : CCArrayExt<SongInfoObject*>(songs)) {
@@ -142,6 +146,44 @@ std::vector<Clip> downloadedCatalog() {
     }
     return entries;
 }
+
+class LocalCatalog {
+    bool m_pending = false;
+    Clock::time_point m_after {};
+    std::vector<Clip> m_items;
+    std::unordered_map<int,size_t> m_index;
+    unsigned m_revision = 0;
+public:
+    static LocalCatalog& get() { static auto* catalog = new LocalCatalog(); return *catalog; }
+    std::vector<Clip> const& items() const { return m_items; }
+    unsigned revision() const { return m_revision; }
+    bool pending() const { return m_pending; }
+    Clip const* find(int song) const {
+        auto match = m_index.find(song);
+        return match == m_index.end() ? nullptr : &m_items[match->second];
+    }
+    void refresh(bool force = false) {
+        if (m_pending || (!force && Clock::now() < m_after)) return;
+        // The game's catalog is copied on the main thread. Disk checks run off it.
+        m_pending = true;
+        auto items = captureCatalog();
+        auto& worker = mr::local::Worker::get();
+        worker.queue(mr::local::Worker::Catalog,[this,items=std::move(items)]() mutable {
+            std::unordered_map<int,size_t> index;
+            try {
+                std::erase_if(items,[](auto const& entry) { return !validFile(entry.path); });
+                for (size_t i=0; i<items.size(); ++i) index.emplace(items[i].songId,i);
+            } catch (...) { items.clear(); index.clear(); }
+            if (mr::local::Worker::get().stopping()) return;
+            Loader::get()->queueInMainThread([this,items=std::move(items),index=std::move(index)]() mutable {
+                m_items = std::move(items); m_index = std::move(index);
+                ++m_revision;
+                m_after = Clock::now()+std::chrono::seconds(30);
+                m_pending = false;
+            });
+        });
+    }
+};
 
 class Player;
 
@@ -253,20 +295,6 @@ public:
         m_sound->getOpenState(nullptr,nullptr,&starved,nullptr);
         return starved;
     }
-    bool file(std::string const& path) {
-        clear();
-        auto system = MusicBus::get().system();
-        if (system && system->createStream(path.c_str(), FMOD_DEFAULT | FMOD_LOOP_OFF, nullptr, &m_sound) == FMOD_OK && start(system)) return true;
-        // FMOD's file path lookup can fail on Windows with non-ASCII account/library paths.
-        std::ifstream input(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
-        if (!input) return false;
-        const auto size = input.tellg();
-        if (size <= 0 || static_cast<uint64_t>(size) > audioCap) return false;
-        ByteVector data(static_cast<size_t>(size));
-        input.seekg(0);
-        return input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()))
-            && bytes(std::move(data), false);
-    }
     bool bytes(ByteVector bytes, bool mp3 = true) {
         clear();
         auto system = MusicBus::get().system();
@@ -334,19 +362,104 @@ void MusicBus::update(float dt) {
 
 class LocalMusic : public CCNode {
     std::vector<Clip> m_bag;
+    std::set<int> m_bad;
     std::mt19937 m_rng { std::random_device{}() };
     Clip m_now;
     Player m_player;
-    bool m_menu = false, m_userPaused = false, m_manual = false;
-    bool m_recover = false;
-    unsigned m_savedPosition = 0;
-    bool wanted() const { return m_manual || Mod::get()->getSettingValue<bool>("shuffle-menu"); }
+    bool m_menu = false, m_userPaused = false, m_manual = false, m_attemptedCycle = false, m_atEnd = false, m_recover = false;
+    enum class Loading { None, Opening, Reading };
+    Loading m_loading = Loading::None;
+    Clock::time_point m_openUntil {};
+    unsigned m_savedPosition = 0, m_generation = 0, m_listRevision = 0, m_catalogRevision = 0;
+    std::string m_listId, m_error;
+    auto& shelf() const { return mr::lists::Shelf::get(true); }
+    bool wanted() const { return shelf().active() || m_manual || Mod::get()->getSettingValue<bool>("shuffle-menu"); }
+    void refill(int after = 0) {
+        m_bag.clear();
+        auto& catalog = LocalCatalog::get();
+        auto list = shelf().active();
+        if (!list) {
+            for (auto const& clip : catalog.items()) if (!m_bad.contains(clip.songId)) m_bag.push_back(clip);
+        } else {
+            for (auto const& item : list->tracks) {
+                auto id = item.get<int>("songId").unwrapOrDefault();
+                if (auto clip = catalog.find(id); clip && !m_bad.contains(id)) m_bag.push_back(*clip);
+            }
+        }
+        if (!list || list->shuffle) {
+            if (after) std::erase_if(m_bag,[&](auto const& song){ return song.songId==after; });
+            std::shuffle(m_bag.begin(),m_bag.end(),m_rng);
+            if (m_bag.size()>1 && m_bag.back().songId==m_now.songId) std::swap(m_bag.back(),m_bag.front());
+        } else {
+            if (after) {
+                auto previous = std::ranges::find(m_bag,after,&Clip::songId);
+                if (previous != m_bag.end()) m_bag.erase(m_bag.begin(),std::next(previous));
+            }
+            std::reverse(m_bag.begin(),m_bag.end());
+        }
+        m_attemptedCycle = !catalog.pending();
+    }
+    void syncList() {
+        auto list = shelf().active();
+        auto id = list ? list->id : std::string();
+        auto revision = list ? list->revision : 0;
+        if (id == m_listId && revision == m_listRevision) return;
+        const bool same = m_listId == id;
+        m_listId = std::move(id);
+        m_listRevision = revision;
+        m_atEnd = false;
+        m_attemptedCycle = false;
+        if (same && list && mr::lists::Shelf::contains(*list,mr::lists::key(m_now.songId))) refill(m_now.songId);
+        else {
+            ++m_generation;
+            m_player.clear(); m_loading = Loading::None;
+            m_now = {}; m_recover = false; m_bag.clear();
+        }
+    }
+    void ready() {
+        m_loading = Loading::None;
+        m_recover = false;
+        if (m_savedPosition) m_player.synchronize(m_savedPosition,true);
+        silenceVanillaMenu();
+        apply();
+    }
+    void readFallback() {
+        m_player.clear();
+        m_loading = Loading::Reading;
+        auto generation = m_generation;
+        mr::local::Worker::get().queue(mr::local::Worker::Audio,[this,generation,path=m_now.path] {
+            mr::local::Bytes bytes;
+            try { bytes = mr::local::readFile(std::filesystem::u8path(path),audioCap); } catch (...) {}
+            if (mr::local::Worker::get().stopping()) return;
+            Loader::get()->queueInMainThread([this,generation,bytes=std::move(bytes)]() mutable {
+                if (generation != m_generation) return;
+                if (m_player.bytes(std::move(bytes),false)) { ready(); return; }
+                m_bad.insert(m_now.songId);
+                m_loading = Loading::None;
+                m_recover = false;
+                m_error = "No se pudo abrir esa pista local.";
+            });
+        });
+    }
+    bool play(Clip clip, unsigned position = 0) {
+        if (clip.path.empty() || m_bad.contains(clip.songId)) return false;
+        ++m_generation;
+        m_now = std::move(clip);
+        m_savedPosition = position;
+        m_recover = false;
+        m_error.clear();
+        if (m_player.network(m_now.path)) {
+            m_loading = Loading::Opening;
+            m_openUntil = Clock::now()+std::chrono::seconds(4);
+        } else readFallback();
+        return true;
+    }
 public:
     static LocalMusic& get() {
         static auto* music = [] {
             auto node = new LocalMusic();
             node->init();
-            node->schedule(schedule_selector(LocalMusic::tick), .75f);
+            node->schedule(schedule_selector(LocalMusic::tick), .17f);
             // This node has no parent. Resume only its scheduled target.
             CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
             return node;
@@ -354,41 +467,56 @@ public:
         return *music;
     }
     bool next() {
+        syncList();
+        auto& catalog = LocalCatalog::get();
+        if (!catalog.revision()) { catalog.refresh(); return catalog.pending(); }
+        auto list = shelf().active();
         if (m_bag.empty()) {
-            m_bag = downloadedCatalog();
-            std::shuffle(m_bag.begin(), m_bag.end(), m_rng);
-            if (m_bag.size() > 1 && m_bag.back().path == m_now.path)
-                std::swap(m_bag.back(), m_bag.front());
+            if (list && !list->loop && m_attemptedCycle) { m_atEnd = true; return false; }
+            refill();
         }
         while (!m_bag.empty()) {
             auto clip = std::move(m_bag.back());
             m_bag.pop_back();
-            if (play(std::move(clip))) return true;
+            if (play(std::move(clip))) { m_userPaused = false; m_atEnd = false; return true; }
         }
+        if (list && !catalog.pending()) m_atEnd = true;
         return false;
     }
-    bool play(Clip clip) {
-        if (!validFile(clip.path) || !m_player.file(clip.path)) return false;
-        m_now = std::move(clip);
-        m_savedPosition = 0;
-        m_recover = false;
-        m_userPaused = false;
-        silenceVanillaMenu();
-        apply();
-        return true;
-    }
     bool playSelected(Clip clip) {
+        syncList();
+        if (auto list=shelf().active(); list && !mr::lists::Shelf::contains(*list,mr::lists::key(clip.songId))) return false;
+        m_bad.erase(clip.songId);
         if (!play(std::move(clip))) return false;
+        if (shelf().active()) refill(m_now.songId);
+        m_userPaused = m_atEnd = false;
         m_manual = true;
         m_menu = true;
         return true;
+    }
+    bool selectPlaylist(std::string const& id,int first=0) {
+        auto list = shelf().find(id);
+        if (!list || list->tracks.empty() || !shelf().activate(id)) return false;
+        syncList();
+        m_bag.clear(); m_attemptedCycle = m_atEnd = m_userPaused = false;
+        m_menu = true;
+        if (first) if (auto clip=LocalCatalog::get().find(first)) return playSelected(*clip);
+        return next();
+    }
+    void clearPlaylist() {
+        shelf().activate({});
+        syncList();
+        m_atEnd = m_manual = m_userPaused = false;
+        m_menu = true;
     }
     bool menuRequest() {
         if (sceneAudio != SceneAudio::Menu) return false;
         m_menu = true;
         if (onlineAudio()) return true;
         if (!wanted()) { m_player.clear(); return false; }
-        if (!m_player.active() && !m_userPaused && !resumeSaved() && !next()) { m_menu = false; return false; }
+        syncList();
+        LocalCatalog::get().refresh();
+        if (!m_player.active() && m_loading == Loading::None && !m_userPaused && !m_atEnd && !resumeSaved() && !next() && !shelf().active()) { m_menu = false; return false; }
         if (m_player.active()) silenceVanillaMenu();
         apply();
         return true;
@@ -396,10 +524,7 @@ public:
     bool resumeSaved() {
         if (!m_recover) return false;
         m_recover = false;
-        if (!validFile(m_now.path) || !m_player.file(m_now.path)) return false;
-        m_player.synchronize(m_savedPosition, true);
-        silenceVanillaMenu();
-        return true;
+        return play(m_now,m_savedPosition);
     }
     void remember() {
         if (m_player.active()) {
@@ -412,15 +537,24 @@ public:
         m_player.set(volume, m_userPaused || onlineAudio());
     }
     bool togglePause() {
-        if (!m_player.active()) { next(); return false; }
+        if (!m_player.active() && m_loading == Loading::None) { m_atEnd = m_attemptedCycle = false; next(); return false; }
         m_userPaused = !m_userPaused;
         apply();
         return m_userPaused;
     }
     void tick(float) {
-        if (!onlineAudio() && !m_userPaused && wanted() && sceneVolume() > 0.f) {
+        if (m_loading == Loading::Opening) {
+            auto state = m_player.pollOpen();
+            if (state == Player::Opening::Ready) ready();
+            else if (state == Player::Opening::Error || Clock::now() >= m_openUntil) readFallback();
+        }
+        if (!onlineAudio() && wanted() && sceneVolume()>0.f) {
+            syncList();
+            if (m_loading != Loading::None || m_userPaused || m_atEnd) { apply(); return; }
+            auto& catalog = LocalCatalog::get();
+            if (catalog.revision() != m_catalogRevision) { m_catalogRevision = catalog.revision(); m_bad.clear(); }
             if (!m_player.active() && (m_recover || m_menu)) {
-                if (!resumeSaved() && !next() && sceneAudio == SceneAudio::Menu) GameManager::get()->playMenuMusic();
+                if (!resumeSaved() && !next() && sceneAudio == SceneAudio::Menu && !shelf().active()) { m_menu = false; GameManager::get()->playMenuMusic(); }
             } else if (m_player.active()) {
                 silenceVanillaMenu();
                 m_recover = false;
@@ -430,8 +564,15 @@ public:
     }
     std::string name() const { return m_now.title.empty() ? "Sin pista local" : m_now.title; }
     std::string artist() const { return m_now.artist; }
+    Clip const& track() const { return m_now; }
+    std::string status() const {
+        if (m_loading != Loading::None) return "Abriendo pista local...";
+        if (m_atEnd && shelf().active()) return "Fin de la lista o sin archivos disponibles.";
+        if (LocalCatalog::get().pending()) return "Leyendo la biblioteca local...";
+        return m_error;
+    }
     unsigned position() const { return m_player.position(); }
-    unsigned duration() const { return m_player.duration(); }
+    unsigned duration() const { return m_loading == Loading::None ? m_player.duration() : 0; }
     bool playing() const { return m_player.active() && !m_userPaused; }
     void seek(unsigned target) { m_player.synchronize(target, true); }
 };
@@ -536,6 +677,35 @@ CCTexture2D* playerArtwork(std::string const& url) {
         });
     }
     return cache.texture.data();
+}
+
+struct TrackArt {
+    CCTexture2D* cover = nullptr;
+    CCTexture2D* banner = nullptr;
+};
+TrackArt localArtwork(std::string const& path) {
+    struct Cache {
+        std::string path;
+        Ref<CCTexture2D> cover, banner;
+        unsigned revision = 0;
+    };
+    static auto& cache = *new Cache();
+    if (path != cache.path) {
+        cache.path=path; cache.cover=nullptr; cache.banner=nullptr;
+        const auto revision=++cache.revision;
+        if (!path.empty()) {
+            mr::local::Worker::get().queue(mr::local::Worker::Artwork,[path,revision] {
+                auto art=mr::local::readArt(path);
+                if (mr::local::Worker::get().stopping()) return;
+                Loader::get()->queueInMainThread([revision,art=std::move(art)]() mutable {
+                    if (revision!=cache.revision) return;
+                    if (auto texture=mr::skin::decodeImage(art.cover)) { cache.cover=texture; texture->release(); }
+                    if (auto texture=mr::skin::decodeImage(art.banner)) { cache.banner=texture; texture->release(); }
+                });
+            });
+        }
+    }
+    return {cache.cover ? cache.cover.data() : cache.banner.data(),cache.banner ? cache.banner.data() : cache.cover.data()};
 }
 
 bool warmupWindow(unsigned position, unsigned length) {
@@ -1033,8 +1203,39 @@ class PersonalSession : public CCNode {
     bool m_paused = false, m_restoreOnMenu = false;
     unsigned m_savedPosition = 0;
     Clock::time_point m_checkpointAt {};
+    std::string m_listId;
+    unsigned m_listRevision = 0;
+    std::mt19937 m_shuffle {std::random_device{}()};
+    auto& shelf() const { return mr::lists::Shelf::get(false); }
+
+    size_t indexOf(std::string_view key) const {
+        auto found = std::ranges::find_if(m_queue,[&](auto const& row) { return stringAt(row,"key") == key; });
+        return static_cast<size_t>(found-m_queue.begin());
+    }
+    void listQueue(mr::lists::List const& list) {
+        m_listId = list.id;
+        m_listRevision = list.revision;
+        loop = list.loop;
+        m_queue = list.tracks;
+        if (list.shuffle) std::shuffle(m_queue.begin(),m_queue.end(),m_shuffle);
+    }
+    void syncPlaylist() {
+        auto list = shelf().active();
+        if (!list) return;
+        loop = list->loop;
+        if (list->id == m_listId && list->revision == m_listRevision) return;
+        auto prior = stringAt(track(),"key");
+        listQueue(*list);
+        auto same = indexOf(prior);
+        m_index = same == m_queue.size() ? 0 : same;
+        if (personalSelected && same == m_queue.size()) {
+            if (m_queue.empty()) stop();
+            else choose(0);
+        }
+    }
 
     void saveQueue() const {
+        if (shelf().active()) return;
         auto queue = matjson::Value::array();
         for (auto const& item : m_queue) queue.push(item);
         Mod::get()->setSavedValue(mr::save::personalQueue,queue);
@@ -1082,8 +1283,16 @@ public:
         }
         if (matched) m_savedPosition = static_cast<unsigned>(std::clamp<int64_t>(saved.get<int64_t>("position").unwrapOrDefault(),0,mr::save::maxPosition));
         loop = saved.get<bool>("loop").unwrapOr(true);
+        if (auto list = shelf().active()) {
+            listQueue(*list);
+            auto index = indexOf(stringAt(saved,"trackKey"));
+            matched = index < m_queue.size() && stringAt(saved,"listId") == list->id;
+            m_index = matched ? index : 0;
+            if (!matched) m_savedPosition = 0;
+            else m_savedPosition = static_cast<unsigned>(std::clamp<int64_t>(saved.get<int64_t>("position").unwrapOrDefault(),0,mr::save::maxPosition));
+        }
         m_paused = saved.get<bool>("paused").unwrapOrDefault();
-        m_restoreOnMenu = matched && !roomWasActive && !token.empty() && saved.get<bool>("active").unwrapOrDefault();
+        m_restoreOnMenu = (matched || (!m_listId.empty() && !m_queue.empty())) && !roomWasActive && !token.empty() && saved.get<bool>("active").unwrapOrDefault();
     }
     void resumeOnMenu() {
         if (std::exchange(m_restoreOnMenu,false)) choose(m_index,m_savedPosition,m_paused);
@@ -1092,6 +1301,8 @@ public:
         if (personalSelected) m_savedPosition = m_audio.position();
         auto data = matjson::Value::object();
         data["index"] = static_cast<int64_t>(m_index);
+        data["listId"] = m_listId;
+        data["trackKey"] = stringAt(track(),"key");
         data["position"] = static_cast<int64_t>(m_savedPosition);
         data["paused"] = m_paused;
         data["loop"] = loop;
@@ -1123,10 +1334,24 @@ public:
         LocalMusic::get().apply();
     }
     bool enqueue(std::vector<matjson::Value> tracks, bool replace, bool playlist = false) {
-        if (tracks.empty() || tracks.size() + (replace ? 0 : m_queue.size()) > mr::save::queueLimit || token.empty()) return false;
+        if (tracks.empty() || token.empty()) return false;
         for (auto& item : tracks) item = mr::save::track(item);
         std::erase_if(tracks,[](auto const& item) { return stringAt(item,"key").empty(); });
         if (tracks.empty()) return false;
+        if (auto list=shelf().active()) {
+            if (replace) {
+                syncPlaylist();
+                auto index = indexOf(stringAt(tracks.front(),"key"));
+                if (index >= m_queue.size()) return false;
+                choose(index);
+                return true;
+            }
+            if (!shelf().add(list->id,tracks)) return false;
+            syncPlaylist();
+            if (!personalSelected && !m_queue.empty()) choose(0);
+            return true;
+        }
+        if (tracks.size()+(replace ? 0 : m_queue.size()) > mr::save::queueLimit) return false;
         if (replace) { m_queue.clear(); m_index = 0; }
         if (playlist) loop = true;
         auto firstNew = m_queue.size();
@@ -1136,11 +1361,36 @@ public:
         checkpoint();
         return true;
     }
+    bool selectPlaylist(std::string const& id,std::string const& first) {
+        auto list = shelf().find(id);
+        if (!list || token.empty() || list->tracks.empty() || !shelf().activate(id)) return false;
+        listQueue(*list);
+        auto index = indexOf(first);
+        if (list->shuffle && index<m_queue.size()) { std::swap(m_queue.front(),m_queue[index]); index=0; }
+        choose(index == m_queue.size() ? 0 : index);
+        return true;
+    }
+    void clearPlaylist() {
+        stop();
+        shelf().activate({});
+        m_listId.clear(); m_listRevision = 0;
+        m_queue = Mod::get()->getSavedValue<matjson::Value>(mr::save::personalQueue).asArray().unwrapOrDefault();
+        if (m_queue.size() > mr::save::queueLimit) m_queue.resize(mr::save::queueLimit);
+        m_index = m_savedPosition = 0; m_paused = false; loop = true;
+        checkpoint();
+    }
     void select(size_t index) { choose(index); }
     void next() {
         if (m_queue.empty()) return;
         if (m_index+1 < m_queue.size()) choose(m_index+1);
-        else if (loop) choose(0);
+        else if (loop) {
+            if (auto list=shelf().active(); list && list->shuffle && m_queue.size()>1) {
+                auto last = stringAt(track(),"key");
+                std::shuffle(m_queue.begin(),m_queue.end(),m_shuffle);
+                if (stringAt(m_queue.front(),"key") == last) std::swap(m_queue.front(),m_queue.back());
+            }
+            choose(0);
+        }
     }
     void previous() {
         if (m_queue.empty()) return;
@@ -1149,7 +1399,10 @@ public:
         else if (loop) choose(m_queue.size()-1);
         else if (personalSelected) seek(0);
     }
-    void setLoop(bool value) { loop = value; checkpoint(); }
+    void setLoop(bool value) {
+        if (auto list=shelf().active()) shelf().order(list->id,list->shuffle,value);
+        loop = value; checkpoint();
+    }
     void seek(unsigned value) {
         auto size = duration();
         m_audio.seek(size > 300 ? std::min(value,size-300) : value);
@@ -1164,6 +1417,7 @@ public:
         checkpoint();
     }
     void tick(float) {
+        syncPlaylist();
         if (!personalSelected) return;
         if (token.empty()) {
             // Keep the queued tracks but never start another request against a revoked device.
@@ -1261,19 +1515,23 @@ class Panel final : public Popup {
         *footerTrack = nullptr, *footerArtist = nullptr, *profileName = nullptr, *profileDetail = nullptr,
         *repeatState = nullptr, *queuePageText = nullptr, *resumeName = nullptr;
     CCDrawNode *mainArt = nullptr, *heroInk = nullptr, *seekInk = nullptr;
-    CCSprite *cover = nullptr, *banner = nullptr, *avatar = nullptr, *playGlyph = nullptr, *pauseGlyph = nullptr, *repeatIcon = nullptr;
-    std::array<CCSprite*,3> resultGlyph {};
-    std::array<CCMenuItemSpriteExtra*,3> modeBtn {}, resultBtn {}, appendBtn {};
+    CCSprite *cover = nullptr, *banner = nullptr, *avatar = nullptr, *playGlyph = nullptr, *pauseGlyph = nullptr, *repeatIcon = nullptr,
+        *nowHeart = nullptr,*nowLiked = nullptr;
+    std::array<CCSprite*,3> resultGlyph {},itemHeart {},itemLiked {};
+    std::array<CCMenuItemSpriteExtra*,3> modeBtn {}, resultBtn {}, appendBtn {},itemFavorite {};
     std::array<CCMenuItemSpriteExtra*,4> sourceBtn {}, queueBtn {};
     std::array<CCLabelBMFont*,3> rowTitle {}, rowMeta {};
     std::array<CCLabelBMFont*,4> queueRow {}, queueMeta {}, queueIndex {};
     CCMenuItemSpriteExtra *importBtn = nullptr, *copyBtn = nullptr, *leaveBtn = nullptr, *libraryBtn = nullptr,
         *ncsBtn = nullptr, *idBtn = nullptr, *loopBtn = nullptr, *retryBtn = nullptr, *backBtn = nullptr, *roomAddBtn = nullptr,
-        *resumeBtn = nullptr;
+        *resumeBtn = nullptr,*playlistsBtn = nullptr,*favoriteBtn = nullptr,*finishAddingBtn = nullptr;
     mr::ui::QuickSettings* quickSettings = nullptr;
+    mr::ui::PlaylistPane* playlistPane = nullptr;
+    bool paneLocal = true;
+    unsigned catalogRevision = 0;
     std::vector<Clip> local;
     std::vector<matjson::Value> catalog, rooms;
-    std::string code, pollKey, message, coverUrl, avatarUrl;
+    std::string code, pollKey, message, coverUrl, avatarUrl, listTarget, localFilter;
     size_t page = 0, queuePage = 0, provider = 0;
     unsigned view = 0;
     Mode mode = Mode::Local;
@@ -1300,18 +1558,21 @@ class Panel final : public Popup {
         m_buttonMenu->addChild(item);
         return item;
     }
-    void loadCover(std::string url) {
+    void loadCover(std::string url,std::string const& path) {
         if (token.empty()) url.clear();
-        if (url != coverUrl) {
-            coverUrl = std::move(url);
+        auto key = path.empty() ? url : "file:"+path;
+        if (key != coverUrl) {
+            coverUrl = std::move(key);
             if (cover) { cover->removeFromParent(); cover = nullptr; }
             if (banner) { banner->removeFromParent(); banner = nullptr; }
         }
         if (cover || coverUrl.empty()) return;
-        auto texture = playerArtwork(coverUrl);
-        if (!texture) return;
-        cover = mr::skin::textureSprite(texture,159,128,72,72);
-        banner = mr::skin::textureSprite(texture,234,126,244,115);
+        TrackArt art;
+        if (!path.empty()) art = localArtwork(path);
+        else { auto image=playerArtwork(url); art={image,image}; }
+        if (!art.cover) return;
+        cover = mr::skin::textureSprite(art.cover,159,128,72,72);
+        if (art.banner) banner = mr::skin::textureSprite(art.banner,234,126,244,115);
         if (banner) { banner->setOpacity(39); m_mainLayer->addChild(banner,-2); }
         if (cover) m_mainLayer->addChild(cover,1);
     }
@@ -1336,11 +1597,27 @@ class Panel final : public Popup {
     size_t results() const {
         return mode == Mode::Local ? local.size() : mode == Mode::Rooms ? rooms.size() : catalog.size();
     }
+    auto& store() const { return mr::lists::Shelf::get(mode==Mode::Local); }
+    matjson::Value resultItem(size_t index) const {
+        if (mode==Mode::Local && index<local.size()) {
+            const auto& song=local[index];
+            return mr::lists::localTrack(song.songId,song.title,song.artist);
+        }
+        if (mode==Mode::Personal && index<catalog.size()) return catalog[index];
+        return {};
+    }
+    matjson::Value nowItem() const {
+        if (roomSelected) return {};
+        if (personalSelected) return PersonalSession::getInstance().track();
+        auto const& song=LocalMusic::get().track();
+        return mr::lists::localTrack(song.songId,song.title,song.artist);
+    }
     void redraw(float) {
         using namespace mr::skin;
         auto& shared = RoomSession::getInstance();
         auto& personal = PersonalSession::getInstance();
         auto& library = LocalMusic::get();
+        if (mode==Mode::Local && catalogRevision!=LocalCatalog::get().revision()) filterLocal();
         auto roomTrack = shared.track();
         auto audioTrack = roomSelected ? roomTrack : personalSelected ? personal.track() : matjson::Value();
         auto roomQueue = valueAt(shared.state(), "queue").asArray().unwrapOrDefault();
@@ -1369,14 +1646,16 @@ class Panel final : public Popup {
         resumeName->setVisible(showResume);
         if (showResume) put(resumeName,shared.bookmarkName(),74,.40f,23);
         visible(copyBtn, codeVisible);
-        visible(linkBtn, token.empty());
+        visible(linkBtn, token.empty() && mode==Mode::Rooms);
         visible(leaveBtn, mode == Mode::Rooms && roomSelected && !codeVisible);
         visible(libraryBtn, mode == Mode::Local);
         visible(ncsBtn, mode == Mode::Local && !codeVisible);
         visible(idBtn, mode == Mode::Local && !codeVisible);
-        visible(loopBtn, mode == Mode::Personal);
-        if (repeatIcon) repeatIcon->setVisible(mode == Mode::Personal);
-        repeatState->setVisible(mode == Mode::Personal);
+        visible(loopBtn, mode == Mode::Personal && !codeVisible);
+        visible(playlistsBtn,mode!=Mode::Rooms && !codeVisible);
+        visible(finishAddingBtn,!listTarget.empty() && mode!=Mode::Rooms && !codeVisible);
+        if (repeatIcon) repeatIcon->setVisible(mode == Mode::Personal && !codeVisible);
+        repeatState->setVisible(mode == Mode::Personal && !codeVisible);
         put(repeatState,personal.loop ? "Repetir: si" : "Repetir: no",52,.43f,14);
         repeatState->setColor(rgb(personal.loop ? mint : dim));
         visible(retryBtn, (roomSelected && shared.audioError()) || (personalSelected && personal.failed()));
@@ -1391,7 +1670,7 @@ class Panel final : public Popup {
             }
         }
         if (mode == Mode::Personal) rounded(mainArt,113.f + 48.f*provider,190,46,17,7,0x3c2b56);
-        if (mode == Mode::Personal) rounded(mainArt,17,127,76,18,5,secondary);
+        if (mode == Mode::Personal && !codeVisible) rounded(mainArt,17,104,76,18,5,secondary);
 
         put(section, codeVisible ? "VINCULA TU CUENTA" : searchView ? mode == Mode::Rooms ? "SALAS PUBLICAS" : "RESULTADOS" : "SONANDO AHORA",193,.48f,34);
         title->setVisible(!searchView); artist->setVisible(!searchView); details->setVisible(!searchView);
@@ -1400,17 +1679,28 @@ class Panel final : public Popup {
         if (!searchView) {
             put(title, codeVisible ? code : trackTitle, 142,.99f,38);
             put(artist, codeVisible ? "Codigo de un solo uso" : trackAuthor, 142,.61f,36);
-            auto summary = streamMode == Mode::Rooms ? stringAt(shared.snapshot,"name") : streamMode == Mode::Personal ? platform(audioTrack) + "  /  Personal" : "BIBLIOTECA DEL JUEGO";
+            auto activeList=streamMode!=Mode::Rooms ? mr::lists::Shelf::get(streamMode==Mode::Local).active() : nullptr;
+            auto summary = activeList ? activeList->name : streamMode == Mode::Rooms ? stringAt(shared.snapshot,"name") : streamMode == Mode::Personal ? platform(audioTrack) + "  /  Personal" : "BIBLIOTECA DEL JUEGO";
             put(details, codeVisible ? "Pegalo en EdgaBot para continuar." : summary, 151,.47f,39);
         }
-        loadCover(codeVisible ? "" : stringAt(audioTrack,"artwork"));
+        loadCover(codeVisible ? "" : stringAt(audioTrack,"artwork"),!codeVisible && !onlineAudio() ? library.track().path : std::string());
         if (banner) banner->setVisible(!searchView);
         if (cover) cover->setVisible(!searchView);
+        const auto playingKey=stringAt(nowItem(),"key");
+        const bool showFavorite=!playingKey.empty() && !searchView && !codeVisible;
+        const bool liked=showFavorite && mr::lists::Shelf::get(!onlineAudio()).liked(playingKey);
+        visible(favoriteBtn,showFavorite);
+        if (nowHeart) nowHeart->setVisible(showFavorite && !liked);
+        if (nowLiked) nowLiked->setVisible(showFavorite && liked);
         for (size_t i=0; i<3; ++i) {
             size_t idx = page*3+i;
             bool show = searchView && idx < results();
             visible(resultBtn[i],show);
-            visible(appendBtn[i],show && mode == Mode::Personal);
+            visible(appendBtn[i],show && (mode == Mode::Personal || (!listTarget.empty() && mode == Mode::Local)));
+            visible(itemFavorite[i],show && mode!=Mode::Rooms);
+            const bool marked=show && mode!=Mode::Rooms && store().liked(stringAt(resultItem(idx),"key"));
+            if (itemHeart[i]) itemHeart[i]->setVisible(show && mode!=Mode::Rooms && !marked);
+            if (itemLiked[i]) itemLiked[i]->setVisible(show && mode!=Mode::Rooms && marked);
             if (resultGlyph[i]) resultGlyph[i]->setVisible(show);
             rowTitle[i]->setVisible(show);
             rowMeta[i]->setVisible(show);
@@ -1419,16 +1709,17 @@ class Panel final : public Popup {
                 auto line = mode == Mode::Local ? local[idx].title : mode == Mode::Rooms ? stringAt(song,"name") : stringAt(song,"title");
                 auto meta = mode == Mode::Local ? local[idx].artist : mode == Mode::Rooms ? "Entra para escuchar la sala" : stringAt(song,"author") + "  /  " + platform(song);
                 const auto y = 155.f - 28.f*i;
-                rounded(mainArt,114,y-12,mode == Mode::Personal ? 218.f : 240.f,24,5,card);
-                put(rowTitle[i],line,mode == Mode::Personal ? 185.f : 205.f,.61f,47);
-                put(rowMeta[i],meta,mode == Mode::Personal ? 183.f : 202.f,.44f,50);
+                rounded(mainArt,114,y-12,mode == Mode::Rooms ? 240.f : 196.f,24,5,card);
+                put(rowTitle[i],line,mode == Mode::Rooms ? 205.f : 168.f,.61f,47);
+                put(rowMeta[i],meta,mode == Mode::Rooms ? 202.f : 166.f,.44f,50);
             }
         }
 
         auto const& list = personal.queue();
-        size_t count = mode == Mode::Personal ? list.size() : mode == Mode::Rooms ? roomQueue.size() : local.size();
+        auto active=mode!=Mode::Rooms ? store().active() : nullptr;
+        size_t count = mode == Mode::Personal ? list.size() : mode == Mode::Rooms ? roomQueue.size() : active ? active->tracks.size() : local.size();
         if (queuePage*4 >= count) queuePage = 0;
-        put(queueTitle, mode == Mode::Local ? "Tu biblioteca" : "Cola de musica",110,.65f,20);
+        put(queueTitle, active ? active->name : mode == Mode::Local ? "Tu biblioteca" : "Cola de musica",110,.65f,20);
         put(queueCount, count ? fmt::format("{} pistas",count) : "Sin pistas en la cola",105,.43f,28);
         put(queuePageText,count ? fmt::format("{} / {}",queuePage+1,(count+3)/4) : "-",37,.42f,14);
         for(size_t i=0; i<4; ++i) {
@@ -1438,9 +1729,10 @@ class Panel final : public Popup {
             visible(queueBtn[i], show && (mode != Mode::Rooms));
             queueRow[i]->setVisible(show); queueMeta[i]->setVisible(show); queueIndex[i]->setVisible(show);
             if (!show) continue;
-            auto song = mode == Mode::Personal ? list[idx] : mode == Mode::Rooms ? roomQueue[idx] : matjson::Value();
-            auto line = mode == Mode::Local ? local[idx].title : stringAt(song,"title");
-            auto sub = mode == Mode::Local ? local[idx].artist : stringAt(song,"author");
+            auto song = mode == Mode::Personal ? list[idx] : mode == Mode::Rooms ? roomQueue[idx] : active ? active->tracks[idx] : matjson::Value();
+            if (mode==Mode::Local && active && !onlineAudio()) real=stringAt(song,"key")==playingKey;
+            auto line = mode == Mode::Local && !active ? local[idx].title : stringAt(song,"title");
+            auto sub = mode == Mode::Local && !active ? local[idx].artist : stringAt(song,"author");
             float y = 187.f-27.f*i;
             rounded(mainArt,371,y-11,119,23,5,real ? 0x34294d : side);
             put(queueIndex[i],fmt::format("{:02}",idx+1),14,.42f,4);
@@ -1449,7 +1741,7 @@ class Panel final : public Popup {
             put(queueRow[i],line,94,.53f,24);
         }
 
-        const auto status = roomSelected || mode == Mode::Rooms ? shared.status() : personalSelected ? personal.status() : std::string();
+        const auto status = roomSelected || mode == Mode::Rooms ? shared.status() : personalSelected ? personal.status() : library.status();
         std::string line = !message.empty() ? message : status;
         if (line.empty()) line = !identityStatus.empty() ? identityStatus : searchView && !results() ? "No hay resultados disponibles." : "Escucha y organiza tu musica.";
         put(notice,line,192,.45f,87);
@@ -1470,15 +1762,21 @@ class Panel final : public Popup {
         if (codeVisible && !claiming && Clock::now() >= nextClaim) claim(false);
     }
 
-    void refreshLocal(bool query) {
-        local = downloadedCatalog();
-        auto value = query ? lower(input->getString()) : std::string();
+    void filterLocal() {
+        auto& downloaded=LocalCatalog::get();
+        local=downloaded.items();
+        catalogRevision=downloaded.revision();
         std::erase_if(local,[&](Clip const& song) {
-            return !value.empty() && lower(song.title+" "+song.artist+" "+std::to_string(song.songId)).find(value) == std::string::npos;
+            return !localFilter.empty() && lower(song.title+" "+song.artist+" "+std::to_string(song.songId)).find(localFilter) == std::string::npos;
         });
+    }
+    void refreshLocal(bool query) {
+        localFilter=query ? lower(input->getString()) : std::string();
+        LocalCatalog::get().refresh(); filterLocal();
     }
     void showMode(Mode next) {
         ++view; searching = false;
+        listTarget.clear();
         mode = next; page = queuePage = 0; message.clear();
         browsing = (next == Mode::Rooms && !roomSelected) || (next == Mode::Local && onlineAudio());
         if (next == Mode::Local) refreshLocal(false);
@@ -1525,6 +1823,12 @@ class Panel final : public Popup {
                     auto tracks = valueAt(data,"tracks").asArray().unwrapOrDefault();
                     size_t count = tracks.size();
                     if (import) {
+                        if (auto target=self->store().find(self->listTarget)) {
+                            auto inserted=self->store().add(target->id,tracks);
+                            self->message=inserted ? fmt::format("{} pistas guardadas en la playlist.",inserted) : "No hay pistas nuevas o la lista esta llena.";
+                            self->redraw(0);
+                            return;
+                        }
                         auto& session = PersonalSession::getInstance();
                         const auto already = session.queue().size();
                         if (session.enqueue(std::move(tracks),false,true)) {
@@ -1538,7 +1842,7 @@ class Panel final : public Popup {
                         self->catalog = std::move(tracks);
                         self->page = 0;
                         self->message = data.get<bool>("playlist").unwrapOrDefault() ? "Enlace de playlist: pulsa Importar." :
-                            count ? "Reproduce una pista o anadela con +." : "No se encontraron coincidencias.";
+                            count ? (self->listTarget.empty()?"Reproduce una pista o anadela con +.":"Pulsa + para guardar la pista en tu lista.") : "No se encontraron coincidencias.";
                     }
                 }
                 self->redraw(0);
@@ -1552,11 +1856,16 @@ class Panel final : public Popup {
             RoomSession::getInstance().leave();
             browsing = false;
             message.clear();
-        } else message = "No se pudo abrir ese archivo. Descargalo de nuevo desde el juego.";
+        } else message = store().active() ? "Esta pista no esta en la lista activa." : "No se pudo abrir ese archivo.";
         redraw(0);
     }
     void playResult(size_t idx, bool add) {
         if (idx >= results()) return;
+        if (mode!=Mode::Rooms && !listTarget.empty()) {
+            const auto inserted=store().add(listTarget,{resultItem(idx)});
+            message=inserted ? "Pista guardada en la playlist." : "Esta pista ya estaba en la lista o no hay espacio.";
+            redraw(0); return;
+        }
         if (mode == Mode::Local) { playLocal(idx); return; }
         if (token.empty()) { message = "Vincula Discord para escuchar."; redraw(0); return; }
         if (mode == Mode::Rooms) {
@@ -1568,7 +1877,7 @@ class Panel final : public Popup {
             if (PersonalSession::getInstance().enqueue({catalog[idx]},!add)) {
                 if (!add) browsing = false;
                 message = add ? "Pista anadida a tu cola." : "";
-            } else message = "La cola admite hasta 500 pistas.";
+            } else message = store().active() ? "Anade esta pista a la lista activa primero." : "La cola admite hasta 500 pistas.";
         }
         redraw(0);
     }
@@ -1667,6 +1976,73 @@ class Panel final : public Popup {
         quickSettings->refresh();
         quickSettings->setVisible(true);
     }
+    bool listenList(bool localMode,std::string const& id,std::string const& key) {
+        if (!localMode) return PersonalSession::getInstance().selectPlaylist(id,key);
+        int first=0;
+        if (key.starts_with("local:")) {
+            auto idText=std::string_view(key).substr(6);
+            (void)std::from_chars(idText.data(),idText.data()+idText.size(),first);
+            if (first && !LocalCatalog::get().find(first)) { LocalCatalog::get().refresh(); return false; }
+        }
+        if (!LocalMusic::get().selectPlaylist(id,first)) return false;
+        PersonalSession::getInstance().stop();
+        RoomSession::getInstance().leave();
+        LocalMusic::get().apply();
+        return true;
+    }
+    void closePlaylists() {
+        if (!playlistPane) return;
+        playlistPane->blur();
+        playlistPane->setVisible(false);
+        m_buttonMenu->setVisible(true);
+        input->setEnabled(true);
+    }
+    void addToList(std::string id) {
+        closePlaylists();
+        ++view; searching=false;
+        listTarget=std::move(id);
+        browsing=true; page=0;
+        if (mode==Mode::Local) refreshLocal(false);
+        message="Busca y pulsa + para guardar. Usa Volver a lista al terminar.";
+        redraw(0);
+    }
+    void showPlaylists(std::string id = {}) {
+        if (mode==Mode::Rooms) return;
+        const bool isLocal=mode==Mode::Local;
+        if (playlistPane && paneLocal!=isLocal) {
+            playlistPane->removeFromParent(); playlistPane=nullptr;
+        }
+        if (!playlistPane) {
+            paneLocal=isLocal;
+            playlistPane=mr::ui::PlaylistPane::create(W,H,isLocal,store(),{
+                [this,isLocal](auto const& list,auto const& key) { return listenList(isLocal,list,key); },
+                [this](auto const& list) { addToList(list); },
+                [isLocal] {
+                    if (isLocal) LocalMusic::get().clearPlaylist();
+                    else PersonalSession::getInstance().clearPlaylist();
+                },
+                [this] { closePlaylists(); redraw(0); }
+            });
+            if (!playlistPane) return;
+            m_mainLayer->addChild(playlistPane,100);
+        }
+        listTarget.clear(); ++view; searching=false; message.clear();
+        input->unfocus(); input->setEnabled(false); m_buttonMenu->setVisible(false);
+        playlistPane->setVisible(true);
+        playlistPane->open(std::move(id));
+    }
+    void onPlaylists(CCObject*) { showPlaylists(std::exchange(listTarget,{})); }
+    void mark(mr::lists::Shelf& shelf,matjson::Value const& item) {
+        const auto key=stringAt(item,"key");
+        if (key.empty()) return;
+        if (shelf.toggleFavorite(item)) message=shelf.liked(key)?"Guardada en Favoritos.":"Quitada de Favoritos.";
+        else message="No hay espacio para otro favorito.";
+        redraw(0);
+    }
+    void onCurrentFavorite(CCObject*) { if (!roomSelected) mark(mr::lists::Shelf::get(!onlineAudio()),nowItem()); }
+    void onItemFavorite(CCObject* sender) {
+        if (mode!=Mode::Rooms) mark(store(),resultItem(page*3+static_cast<CCNode*>(sender)->getTag()));
+    }
     void onResumeRoom(CCObject*) {
         auto& session = RoomSession::getInstance();
         if (token.empty()) { message = "Vincula Discord para volver a la sala."; redraw(0); return; }
@@ -1697,7 +2073,14 @@ class Panel final : public Popup {
     void onAppend(CCObject* sender) { playResult(page*3+static_cast<CCNode*>(sender)->getTag(),true); }
     void onQueue(CCObject* sender) {
         auto idx = queuePage*4+static_cast<CCNode*>(sender)->getTag();
-        if (mode == Mode::Local) playLocal(idx);
+        if (mode == Mode::Local) {
+            if (auto list=store().active()) {
+                if (idx>=list->tracks.size()) return;
+                if (listenList(true,list->id,stringAt(list->tracks[idx],"key"))) { message.clear(); browsing=false; }
+                else message="Esa pista no esta descargada.";
+                redraw(0);
+            } else playLocal(idx);
+        }
         else if (!token.empty() && mode == Mode::Personal && idx < PersonalSession::getInstance().queue().size()) {
             PersonalSession::getInstance().select(idx);
             browsing = false; message.clear(); redraw(0);
@@ -1729,10 +2112,10 @@ class Panel final : public Popup {
             if (!song || song->m_unloaded) { manager->getSongInfo(id,false); message = "Verificando el ID. Pulsa de nuevo en unos segundos."; }
             else if (song->m_isBlocked) message = "El juego no permite descargar esta pista.";
             else if (manager->isSongDownloaded(id)) {
-                refreshLocal(false);
-                auto match = std::find_if(local.begin(),local.end(),[id](auto const& row) { return row.songId == id; });
-                if (match != local.end()) { playLocal(static_cast<size_t>(match-local.begin())); return; }
-                message = "El archivo no esta disponible en el juego.";
+                LocalCatalog::get().refresh(true);
+                if (LocalMusic::get().playSelected({song->m_songName,song->m_artistName,manager->pathForSong(id),id})) {
+                    PersonalSession::getInstance().stop(); RoomSession::getInstance().leave(); browsing=false; message.clear();
+                } else message="Agrega esta pista a la lista activa para escucharla.";
             } else { manager->downloadSong(id); message = "Descarga solicitada desde Geometry Dash."; }
         }
         redraw(0);
@@ -1898,7 +2281,12 @@ public:
             sourceBtn[i] = button(sources[i],136.f+i*48.f,198,47,17,menu_selector(Panel::onSource),{},true,static_cast<int>(i));
         linkBtn = button("Vincular",55,108,75,19,menu_selector(Panel::launchPair));
         copyBtn = button("Copiar codigo",55,86,75,19,menu_selector(Panel::copy));
-        libraryBtn = button("Biblioteca",55,136,76,17,menu_selector(Panel::onLibrary),{},true);
+        libraryBtn = button("Biblioteca",55,114,76,17,menu_selector(Panel::onLibrary),{},true);
+        playlistsBtn = button("Playlists",55,137,76,17,menu_selector(Panel::onPlaylists),"list");
+        finishAddingBtn = button("Volver a lista",55,68,75,12,menu_selector(Panel::onPlaylists));
+        favoriteBtn = button("",342,179,21,19,menu_selector(Panel::onCurrentFavorite));
+        nowHeart=glyph(m_mainLayer,"heart",342,179,12,dim);
+        nowLiked=glyph(m_mainLayer,"heart-fill",342,179,12,0xf29cd1);
         ncsBtn = button("NCS",36,87,33,18,menu_selector(Panel::onNCS));
         idBtn = button("Por ID",74,87,37,18,menu_selector(Panel::onId));
         leaveBtn = button("Salir de sala",55,86,75,19,menu_selector(Panel::onLeave));
@@ -1910,8 +2298,11 @@ public:
             rowTitle[i] = label(m_mainLayer," ",139,y+4,.61f,text,true);
             rowMeta[i] = label(m_mainLayer," ",139,y-5,.44f,dim,true);
             resultGlyph[i] = glyph(m_mainLayer,"play",126,y,12,accent);
-            resultBtn[i] = button("",222,y,214,23,menu_selector(Panel::onResult),{},true,i);
-            appendBtn[i] = button("",344,y,18,23,menu_selector(Panel::onAppend),"plus",true,i);
+            resultBtn[i] = button("",211,y,194,23,menu_selector(Panel::onResult),{},true,i);
+            itemFavorite[i] = button("",319,y,19,20,menu_selector(Panel::onItemFavorite),{},false,i);
+            itemHeart[i]=glyph(m_mainLayer,"heart",319,y,12,dim);
+            itemLiked[i]=glyph(m_mainLayer,"heart-fill",319,y,12,0xf29cd1);
+            appendBtn[i] = button("",344,y,18,20,menu_selector(Panel::onAppend),"plus",false,i);
         }
         for (int i=0; i<4; ++i) {
             auto y = 187.f - 27.f*i;
@@ -1925,9 +2316,9 @@ public:
         button("Anterior",202,43,57,19,menu_selector(Panel::onPrevious),"back",true);
         button("",250,43,28,27,menu_selector(Panel::onPlayPause),{},true);
         button("Siguiente",298,43,58,19,menu_selector(Panel::onNext),"skip",true);
-        loopBtn = button("",55,136,76,18,menu_selector(Panel::onLoop),{},true);
-        repeatIcon = glyph(m_mainLayer,"loop",30,136,13,mint);
-        repeatState = label(m_mainLayer," ",44,136,.43f,mint,true);
+        loopBtn = button("",55,113,76,18,menu_selector(Panel::onLoop),{},true);
+        repeatIcon = glyph(m_mainLayer,"loop",30,113,13,mint);
+        repeatState = label(m_mainLayer," ",44,113,.43f,mint,true);
         retryBtn = button("Reintentar",367,43,54,17,menu_selector(Panel::onRetry));
         for (int i=0; i<20; ++i)
             button("",157.f+186.f*i/19.f,18,9.8f,12,menu_selector(Panel::onSeek),{},true,i);
@@ -1944,6 +2335,8 @@ public:
     }
     void keyBackClicked() override {
         if (quickSettings && quickSettings->isVisible()) { closeSettings(); return; }
+        if (playlistPane && playlistPane->isVisible()) { closePlaylists(); redraw(0); return; }
+        if (!listTarget.empty()) { onPlaylists(nullptr); return; }
         Popup::keyBackClicked();
     }
     void onClose(CCObject* sender) override {
@@ -2046,11 +2439,12 @@ class MusicDock final : public CCNode {
         if (m_playIcon) m_playIcon->setVisible(!playing);
         if (m_pauseIcon) m_pauseIcon->setVisible(playing);
         if (m_volumeIcon) m_volumeIcon->setColor(rgb(masterVolume ? accent : dim));
-        auto artwork = token.empty() ? std::string() : stringAt(track,"artwork");
+        const auto path=onlineAudio()?std::string():local.track().path;
+        auto artwork = !path.empty()?"file:"+path:token.empty()?std::string():stringAt(track,"artwork");
         if (m_cover && m_artwork != artwork) { m_cover->removeFromParent(); m_cover = nullptr; }
         m_artwork = std::move(artwork);
         if (!m_cover && !m_artwork.empty()) {
-            if (auto texture = playerArtwork(m_artwork)) {
+            if (auto texture = !path.empty()?localArtwork(path).cover:playerArtwork(m_artwork)) {
                 m_cover = textureSprite(texture,22.f,22.f,30.f,30.f);
                 if (m_cover) m_tray->addChild(m_cover,1);
             }
@@ -2214,6 +2608,7 @@ $on_game(Loaded) {
 $on_game(Exiting) {
     PersonalSession::getInstance().checkpoint();
     if (Mod::get()->saveData().isErr()) log::warn("Could not save Music Rooms playback state.");
+    mr::local::Worker::get().stop();
 }
 
 class $modify(MusicRoomsMenu, MenuLayer) {
