@@ -3,7 +3,7 @@
   "gd": { "win": "2.2091" },
   "id": "akiomae.music-rooms",
   "name": "Music Rooms",
-  "version": "v1.1.0",
+  "version": "v1.1.1",
   "developer": "Akiomae",
   "description": "Shuffle your downloaded songs, build a personal queue, or join a public listening room without leaving Geometry Dash.",
   "links": {

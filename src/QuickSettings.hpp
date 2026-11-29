@@ -14,7 +14,43 @@ class QuickSettings final : public CCNode {
         "play-in-pause", "play-in-editor", "duck-editor-preview", "smooth-scenes", "mini-menu", "mini-pause"
     };
     inline static constexpr std::array<float,6> rows {181,126,100,74,46,21};
-    std::array<CCLabelBMFont*,6> labels {};
+    struct SwitchFace {
+        CCDrawNode* track = nullptr;
+        CCDrawNode* knob = nullptr;
+        bool initialized = false, checked = false, enabled = false;
+
+        void bind(CCNode* parent, float x, float y) {
+            auto base = CCNode::create();
+            base->setPosition({x,y});
+            track = CCDrawNode::create();
+            knob = CCDrawNode::create();
+            base->addChild(track);
+            base->addChild(knob,1);
+            parent->addChild(base,1);
+        }
+        void set(bool on, bool available, bool animate) {
+            using skin::rgba;
+            if (initialized && checked == on && enabled == available) return;
+            const bool slide = animate && initialized && checked != on && enabled && available;
+            checked = on;
+            enabled = available;
+            initialized = true;
+
+            track->clear();
+            track->drawSegment({-11,0},{11,0},9.5f,rgba(!available ? 0x352c44 : on ? 0xb288ff : 0x544661));
+            track->drawSegment({-11,0},{11,0},8.6f,rgba(!available ? 0x211b2b : on ? 0x8959de : 0x332a42));
+
+            knob->clear();
+            knob->drawDot({.25f,-.65f},7.25f,rgba(0x100a1a,.34f));
+            knob->drawDot({0,0},6.75f,rgba(!available ? 0x82758f : on ? 0xfffaff : 0xd6c9e3));
+            const CCPoint destination {on ? 10.8f : -10.8f,0.f};
+            knob->stopAllActions();
+            if (slide) knob->runAction(CCEaseSineOut::create(CCMoveTo::create(.14f,destination)));
+            else knob->setPosition(destination);
+        }
+    };
+    inline static constexpr float switchX = 286.f;
+    std::array<SwitchFace,6> faces {};
     std::array<CCMenuItemSpriteExtra*,6> switches {};
     std::array<CCMenuItemSpriteExtra*,21> ticks {};
     CCMenu* m_menu = nullptr;
@@ -35,7 +71,7 @@ class QuickSettings final : public CCNode {
         auto mod = Mod::get();
         if (i >= keys.size() || (i == 2 && !mod->getSettingValue<bool>(keys[1]))) return;
         mod->setSettingValue<bool>(keys[i],!mod->getSettingValue<bool>(keys[i]));
-        refresh();
+        refresh(true);
     }
     void volume(CCObject* sender) {
         auto mod = Mod::get();
@@ -78,12 +114,12 @@ class QuickSettings final : public CCNode {
         m_menu->setPosition({0,0});
         cardLayer->addChild(m_menu,2);
         add("",307,220,22,20,menu_selector(QuickSettings::dismiss),0,"close");
-        for (size_t i=0; i<rows.size(); ++i)
-            switches[i] = add("",279,rows[i],63,19,menu_selector(QuickSettings::toggle),static_cast<int>(i),{},true);
+        for (size_t i=0; i<rows.size(); ++i) {
+            faces[i].bind(cardLayer,switchX,rows[i]);
+            switches[i] = add("",switchX,rows[i],56,22,menu_selector(QuickSettings::toggle),static_cast<int>(i),{},true);
+        }
         for (int i=0; i<=20; ++i)
             ticks[i] = add("",146+i*5.65f,157,5.65f,18,menu_selector(QuickSettings::volume),i,{},true);
-        for (size_t i=0; i<rows.size(); ++i)
-            labels[i] = label(cardLayer," ",291,rows[i],.45f,text);
         refresh();
         return true;
     }
@@ -94,25 +130,23 @@ public:
         pane->autorelease();
         return pane;
     }
-    void refresh() {
+    void refresh(bool animate = false) {
         using namespace skin;
         auto mod = Mod::get();
         m_values->clear();
         for (size_t i=0; i<keys.size(); ++i) {
             const bool enabled = i != 2 || mod->getSettingValue<bool>(keys[1]);
             const bool on = enabled && mod->getSettingValue<bool>(keys[i]);
-            rounded(m_values,249,rows[i]-8,60,16,8,on ? 0x49356b : secondary);
-            rounded(m_values,on ? 263.f : 255.f,rows[i]-4,8,8,4,on ? accent : dim);
-            put(labels[i],on ? "ACTIVO" : "NO",31,.43f);
-            labels[i]->setColor(rgb(on ? mint : dim));
+            faces[i].set(on,enabled,animate);
             switches[i]->setEnabled(enabled);
         }
         const bool active = mod->getSettingValue<bool>(keys[0]);
         const auto gain = static_cast<float>(std::clamp<int64_t>(mod->getSettingValue<int64_t>("pause-volume"),0,100));
-        rounded(m_values,146,155.5f,113,3,1.5f,0x504366);
+        m_values->drawSegment({146,157},{259,157},1.8f,rgba(active ? 0x504366 : 0x352d43));
         if (active) {
-            rounded(m_values,146,155.5f,113*gain/100.f,3,1.5f,accent);
-            rounded(m_values,143.5f+113*gain/100.f,154.5f,5,5,2.5f,accent);
+            const CCPoint tip {146.f+113.f*gain/100.f,157.f};
+            if (gain > 0.f) m_values->drawSegment({146,157},tip,1.8f,rgba(accent));
+            m_values->drawDot(tip,3.15f,rgba(0xf3e8ff));
         }
         put(m_percent,active ? fmt::format("{}%",static_cast<int>(gain)) : "--",28,.53f);
         for (auto item : ticks) item->setEnabled(active);
