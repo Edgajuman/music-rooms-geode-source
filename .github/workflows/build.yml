@@ -14,18 +14,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows:
-    name: Windows x64 · GD 2.2091
+  checks:
+    name: Test shared features and package targets
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check package compatibility and feature parity
+        run: node --test tests/buildTargets.test.cjs
       - name: Check dock placement across viewport sizes
         run: c++ -std=c++23 -Wall -Wextra -Werror tests/dockLayout.test.cpp -o "$RUNNER_TEMP/check-dock" && "$RUNNER_TEMP/check-dock"
       - name: Check local cover reading and bounded asynchronous work
         run: c++ -std=c++23 -Wall -Wextra -Werror -pthread tests/localMedia.test.cpp -o "$RUNNER_TEMP/check-media" && "$RUNNER_TEMP/check-media"
+
+  windows:
+    name: Windows x64 · GD 2.2091 / Geode 6
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: geode-sdk/build-geode-mod-docker@2d9a2955ddce550536a8f17aab8900ab7e088926 # v1
         with:
           target: win
           sdk: given
           upload: true
+
+  windows-legacy:
+    name: Windows x64 · GD 2.2081 / Geode 5
+    needs: checks
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Select the legacy game and SDK
+        run: node tools/prepare-target.cjs 2.2081
+      - uses: geode-sdk/build-geode-mod@e754b8fb032396edc36a18b2da370fe284d2236c # v1
+        id: legacy
+        with:
+          target: Win64
+          sdk: given
+          cli: v4.0.2
+          bindings-ref: 6ff67eb08fcd8e48fa2594086a7319b3a1bef031
+          use-lto: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: geode-build-win-gd-2.2081
+          path: ${{ steps.legacy.outputs.build-output }}/akiomae.music-rooms.geode
+          if-no-files-found: error

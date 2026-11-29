@@ -81,7 +81,7 @@ inline CCSprite* brand(CCNode* parent, float x, float y, float size) {
     return sprite;
 }
 inline CCSprite* glyph(CCNode* parent, std::string_view name, float x, float y, float size, unsigned color = text) {
-    auto file = fmt::format("{}/mr-ui-{}.png", Mod::get()->getID(), name);
+    const auto file = Mod::get()->expandSpriteName(fmt::format("mr-ui-{}.png", name));
     auto sprite = CCSprite::create(file.c_str());
     if (!sprite) sprite = CCSprite::create("mr-brand.png"_spr);
     if (!sprite) return nullptr;
@@ -90,6 +90,12 @@ inline CCSprite* glyph(CCNode* parent, std::string_view name, float x, float y, 
     sprite->setPosition({x,y});
     parent->addChild(sprite);
     return sprite;
+}
+inline CCSprite* buttonGlyph(CCMenuItemSpriteExtra* button, std::string_view icon, float size, unsigned color = text) {
+    auto face = button->getNormalImage();
+    if (!face) return nullptr;
+    const auto bounds = face->getContentSize();
+    return glyph(face,icon,bounds.width*.5f,bounds.height*.5f,size,color);
 }
 inline CCNode* button(std::string const& title, float w, float h, bool primary = false, std::string_view glyph = {}, bool quiet = false) {
     auto node = CCNode::create();

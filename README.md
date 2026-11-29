@@ -16,4 +16,6 @@ Your personal queue and playhead are saved when you close the game. If you were 
 
 Local songs can display embedded MP3 art or a matching PNG/JPEG placed next to the audio (for example, `12345.png`, `12345-cover.jpg`, or `12345-banner.png`). Only songs already available to the game are included in the local player.
 
+On Windows x64, choose the matching download: **Geometry Dash 2.2091 + Geode 6.1.0** or **Geometry Dash 2.2081 + Geode 5.0.0 or newer 5.x**. Install only one build.
+
 [Download Music Rooms](https://github.com/Edgajuman/music-rooms-geode-source/releases/latest) · [Report a problem](https://github.com/Edgajuman/music-rooms-geode-source/issues) · [Credits](CREDITS.md)

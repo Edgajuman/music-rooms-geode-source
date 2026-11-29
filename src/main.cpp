@@ -2261,8 +2261,6 @@ public:
         seekInk = CCDrawNode::create();
         m_mainLayer->addChild(mainArt,-1);
         m_mainLayer->addChild(seekInk,1);
-        playGlyph = glyph(m_mainLayer,"play",250,43,16,surface);
-        pauseGlyph = glyph(m_mainLayer,"pause",250,43,16,surface);
         input = TextInput::create(188.f,"Titulo, artista o enlace","chatFont.fnt");
         input->setPosition({208,220});
         input->setMaxCharCount(500);
@@ -2285,8 +2283,8 @@ public:
         playlistsBtn = button("Playlists",55,137,76,17,menu_selector(Panel::onPlaylists),"list");
         finishAddingBtn = button("Volver a lista",55,68,75,12,menu_selector(Panel::onPlaylists));
         favoriteBtn = button("",342,179,21,19,menu_selector(Panel::onCurrentFavorite));
-        nowHeart=glyph(m_mainLayer,"heart",342,179,12,dim);
-        nowLiked=glyph(m_mainLayer,"heart-fill",342,179,12,0xf29cd1);
+        nowHeart = buttonGlyph(favoriteBtn,"heart",14,text);
+        nowLiked = buttonGlyph(favoriteBtn,"heart-fill",14,0xf29cd1);
         ncsBtn = button("NCS",36,87,33,18,menu_selector(Panel::onNCS));
         idBtn = button("Por ID",74,87,37,18,menu_selector(Panel::onId));
         leaveBtn = button("Salir de sala",55,86,75,19,menu_selector(Panel::onLeave));
@@ -2300,8 +2298,8 @@ public:
             resultGlyph[i] = glyph(m_mainLayer,"play",126,y,12,accent);
             resultBtn[i] = button("",211,y,194,23,menu_selector(Panel::onResult),{},true,i);
             itemFavorite[i] = button("",319,y,19,20,menu_selector(Panel::onItemFavorite),{},false,i);
-            itemHeart[i]=glyph(m_mainLayer,"heart",319,y,12,dim);
-            itemLiked[i]=glyph(m_mainLayer,"heart-fill",319,y,12,0xf29cd1);
+            itemHeart[i] = buttonGlyph(itemFavorite[i],"heart",13,text);
+            itemLiked[i] = buttonGlyph(itemFavorite[i],"heart-fill",13,0xf29cd1);
             appendBtn[i] = button("",344,y,18,20,menu_selector(Panel::onAppend),"plus",false,i);
         }
         for (int i=0; i<4; ++i) {
@@ -2314,7 +2312,9 @@ public:
         button("",395,76,20,15,menu_selector(Panel::onQueuePage),"prev",false,0);
         button("",465,76,20,15,menu_selector(Panel::onQueuePage),"next",false,1);
         button("Anterior",202,43,57,19,menu_selector(Panel::onPrevious),"back",true);
-        button("",250,43,28,27,menu_selector(Panel::onPlayPause),{},true);
+        auto playbackButton = button("",250,43,28,27,menu_selector(Panel::onPlayPause),{},true);
+        playGlyph = buttonGlyph(playbackButton,"play",16,surface);
+        pauseGlyph = buttonGlyph(playbackButton,"pause",16,surface);
         button("Siguiente",298,43,58,19,menu_selector(Panel::onNext),"skip",true);
         loopBtn = button("",55,113,76,18,menu_selector(Panel::onLoop),{},true);
         repeatIcon = glyph(m_mainLayer,"loop",30,113,13,mint);
@@ -2521,12 +2521,9 @@ class MusicDock final : public CCNode {
         m_controls[1] = addMediaButton(176,25,{},menu_selector(MusicDock::play));
         m_controls[2] = addMediaButton(202,20,"skip",menu_selector(MusicDock::next));
         m_controls[3] = addMediaButton(226,18,{},menu_selector(MusicDock::mute));
-        m_playIcon = glyph(m_tray,"play",176,22,13,accent);
-        m_pauseIcon = glyph(m_tray,"pause",176,22,13,accent);
-        m_volumeIcon = glyph(m_tray,"volume",226,22,11,accent);
-        if (m_playIcon) m_playIcon->setZOrder(3);
-        if (m_pauseIcon) m_pauseIcon->setZOrder(3);
-        if (m_volumeIcon) m_volumeIcon->setZOrder(3);
+        m_playIcon = buttonGlyph(m_controls[1],"play",13,accent);
+        m_pauseIcon = buttonGlyph(m_controls[1],"pause",13,accent);
+        m_volumeIcon = buttonGlyph(m_controls[3],"volume",11,accent);
         closeTray();
         scheduleUpdate();
         return true;
