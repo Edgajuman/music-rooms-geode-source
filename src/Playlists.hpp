@@ -73,7 +73,7 @@ class Shelf {
     }
     void load() {
         auto payload = Mod::get()->getSavedValue<matjson::Value>(storage());
-        auto folders = payload.get("lists").unwrapOrDefault().asArray().unwrapOrDefault();
+        auto folders = payload.get<matjson::Value>("lists").unwrapOrDefault().asArray().unwrapOrDefault();
         m_counter = static_cast<unsigned>(std::clamp<int64_t>(payload.get<int64_t>("counter").unwrapOrDefault(),0,1'000'000));
         for (auto const& data : folders) {
             auto id = field(data,"id");
@@ -84,7 +84,7 @@ class Shelf {
             List list {id,isFavorite ? "Favoritos" : cleanName(field(data,"name")),{},
                 data.get<bool>("shuffle").unwrapOrDefault(),data.get<bool>("loop").unwrapOr(true),0};
             if (list.name.empty() || (isFavorite && !m_lists.front().tracks.empty())) continue;
-            auto items = data.get("tracks").unwrapOrDefault().asArray().unwrapOrDefault();
+            auto items = data.get<matjson::Value>("tracks").unwrapOrDefault().asArray().unwrapOrDefault();
             for (auto const& item : items) {
                 if (list.tracks.size() >= mr::save::queueLimit || m_items >= maxMemberships) break;
                 auto track = clean(item);
