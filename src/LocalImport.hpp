@@ -31,7 +31,7 @@ inline ImportScan scanAudio(std::vector<std::filesystem::path> const& selected, 
     size_t inspected = 0;
     auto append = [&](fs::path const& item) {
         std::error_code error;
-        if (!fs::is_regular_file(item.symlink_status(error))) return;
+        if (!fs::is_regular_file(fs::symlink_status(item,error))) return;
         auto ext = utf8(item.extension());
         for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (ext!=".mp3" && ext!=".wav" && ext!=".flac" && ext!=".ogg" && ext!=".aiff" && ext!=".aif") return;
@@ -47,7 +47,7 @@ inline ImportScan scanAudio(std::vector<std::filesystem::path> const& selected, 
         if (stop() || result.limited) break;
         if (!folders) { append(path); continue; }
         std::error_code error;
-        if (!fs::is_directory(path.symlink_status(error))) continue;
+        if (!fs::is_directory(fs::symlink_status(path,error))) continue;
         auto it = fs::recursive_directory_iterator(path,fs::directory_options::skip_permission_denied,error);
         const auto end = fs::recursive_directory_iterator();
         while (!error && it!=end && !stop() && !result.limited) {
