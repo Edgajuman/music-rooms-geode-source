@@ -22,6 +22,7 @@ class AudioRelay {
     using Clock = std::chrono::steady_clock;
     inline static std::atomic<unsigned> running {0};
     std::atomic<bool> cancelled {false};
+    std::atomic<bool> interruptedRead {false};
     SOCKET listener = INVALID_SOCKET;
     unsigned port = 0;
     std::string ticket;
@@ -102,8 +103,13 @@ class AudioRelay {
         // it to the requested time, so there is no need for native HTTP seeks.
         if (!sendAll(client,"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n")) return;
         std::array<char,16*1024> buffer {};
-        DWORD read = 0;
-        while (!cancelled.load() && WinHttpReadData(request,buffer.data(),static_cast<DWORD>(buffer.size()),&read) && read) {
+        while (!cancelled.load()) {
+            DWORD read = 0;
+            if (!WinHttpReadData(request,buffer.data(),static_cast<DWORD>(buffer.size()),&read)) {
+                interruptedRead.store(!cancelled.load());
+                break;
+            }
+            if (!read) break;
             if (!sendAll(client,std::string_view(buffer.data(),read))) break;
         }
         shutdown(client,SD_SEND);
@@ -143,6 +149,7 @@ public:
         return relay;
     }
     void stop() { cancelled.store(true); }
+    bool interrupted() const { return interruptedRead.load(); }
     std::string url() const { return "http://127.0.0.1:" + std::to_string(port) + "/stream/" + ticket; }
 };
 } // namespace mr

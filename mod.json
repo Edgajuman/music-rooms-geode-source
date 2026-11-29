@@ -3,7 +3,7 @@
   "gd": { "win": "2.2091" },
   "id": "akiomae.music-rooms",
   "name": "Music Rooms",
-  "version": "v1.0.2",
+  "version": "v1.1.0",
   "developer": "Akiomae",
   "description": "Shuffle your downloaded songs, build a personal queue, or join a public listening room without leaving Geometry Dash.",
   "links": {
@@ -18,6 +18,17 @@
     "shuffle-menu": { "type": "bool", "name": "Mezclar musica del menu", "default": true,
       "description": "Reproduce al azar las canciones descargadas registradas por Geometry Dash, incluso sin conexion." },
     "include-builtins": { "type": "bool", "name": "Incluir canciones oficiales", "default": true },
-    "menu-volume": { "type": "int", "name": "Volumen de Music Rooms (%)", "min": 0, "max": 100, "default": 65 }
+    "scene-audio": { "type": "title", "name": "Audio segun la pantalla" },
+    "menu-volume": { "type": "int", "name": "Volumen en menus (%)", "min": 0, "max": 100, "default": 65 },
+    "play-in-pause": { "type": "bool", "name": "Reproducir al pausar un nivel", "default": true },
+    "pause-volume": { "type": "int", "name": "Volumen durante la pausa (%)", "min": 0, "max": 100, "default": 65,
+      "enable-if": "play-in-pause", "control": { "slider": true } },
+    "play-in-editor": { "type": "bool", "name": "Reproducir en el editor", "default": false,
+      "description": "Usa el volumen de menus mientras editas. Durante una partida activa la musica del mod se silencia." },
+    "duck-editor-preview": { "type": "bool", "name": "Bajar volumen durante la vista previa", "default": true, "enable-if": "play-in-editor" },
+    "smooth-scenes": { "type": "bool", "name": "Fundidos de audio", "default": true },
+    "hover-player": { "type": "title", "name": "Mini reproductor al pasar el puntero" },
+    "mini-menu": { "type": "bool", "name": "Mini reproductor en el menu", "default": true },
+    "mini-pause": { "type": "bool", "name": "Mini reproductor en pausa", "default": true }
   }
 }

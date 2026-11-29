@@ -8,6 +8,8 @@ Give Geometry Dash a soundtrack of your own. Rediscover songs you've already dow
 - **Personal player:** Link Discord to search for tracks, add YouTube, SoundCloud, or Spotify links, and import public YouTube and Spotify playlists into your queue.
 - **Public rooms:** Join a room at its current track and playback position. Close the player and keep listening.
 
-Press **F8** to open the player. Your music stays with you in the menus and on the pause screen, then goes quiet while you play a level or use the editor.
+Click the Music Rooms icon or press **F8** to open the player. Hover over the icon to see the cover art and playback controls without leaving the menu or pause screen.
+
+Your personal queue and playhead are saved when you close the game. If you were listening in a public room, the player offers to reconnect at its current position. In **Quick Settings**, you can change the pause volume, turn on music in the editor, or disable the hover player and audio fades.
 
 [Download Music Rooms](https://github.com/Edgajuman/music-rooms-geode-source/releases/latest) · [Report a problem](https://github.com/Edgajuman/music-rooms-geode-source/issues) · [Credits](CREDITS.md)

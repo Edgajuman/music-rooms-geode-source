@@ -1,15 +1,18 @@
 #include <Geode/Geode.hpp>
+#include <Geode/binding/EditorUI.hpp>
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/LevelTools.hpp>
 #include <Geode/binding/MusicBrowser.hpp>
 #include <Geode/binding/MusicDownloadManager.hpp>
 #include <Geode/binding/SongInfoObject.hpp>
+#include <Geode/binding/Slider.hpp>
 #include <Geode/fmod/fmod.hpp>
 #include <Geode/modify/GameManager.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/loader/GameEvent.hpp>
 #include <Geode/ui/Popup.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/utils/async.hpp>
@@ -17,6 +20,9 @@
 #include <Geode/utils/web.hpp>
 #include "AudioRelay.hpp"
 #include "DeviceCredential.hpp"
+#include "DockLayout.hpp"
+#include "PlaybackSave.hpp"
+#include "QuickSettings.hpp"
 #include "Skin.hpp"
 
 #include <algorithm>
@@ -24,13 +30,16 @@
 #include <charconv>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <set>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace geode::prelude;
@@ -44,11 +53,12 @@ std::string token; // Only an EdgaBot device credential, never an OAuth or Disco
 matjson::Value discordProfile;
 enum class SceneAudio { Menu, Playing, Paused, Editor };
 SceneAudio sceneAudio = SceneAudio::Menu;
+bool editorPreview = false;
 bool roomSelected = false;
 bool personalSelected = false;
 int masterVolume = 100;
+int lastAudibleVolume = 100;
 bool onlineAudio() { return roomSelected || personalSelected; }
-bool audible(SceneAudio phase) { return phase == SceneAudio::Menu || phase == SceneAudio::Paused; }
 void unlinkExpired() { token.clear(); discordProfile = matjson::Value(); mr::device::forget(); }
 
 matjson::Value valueAt(matjson::Value const& row, std::string_view key) {
@@ -69,9 +79,25 @@ float percent(std::string_view key) {
     return static_cast<float>(std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>(key), 0, 100)) / 100.f;
 }
 
-float sceneVolume() {
-    return audible(sceneAudio) ? percent("menu-volume") * masterVolume / 100.f : 0.f;
+float sceneVolume(SceneAudio phase = sceneAudio) {
+    auto mod = Mod::get();
+    float gain = 0.f;
+    switch (phase) {
+        case SceneAudio::Menu: gain = percent("menu-volume"); break;
+        case SceneAudio::Paused:
+            if (mod->getSettingValue<bool>("play-in-pause")) gain = percent("pause-volume");
+            break;
+        case SceneAudio::Editor:
+            if (mod->getSettingValue<bool>("play-in-editor")) {
+                gain = percent("menu-volume");
+                if (editorPreview && mod->getSettingValue<bool>("duck-editor-preview")) gain *= .18f;
+            }
+            break;
+        case SceneAudio::Playing: break;
+    }
+    return gain * masterVolume / 100.f;
 }
+bool audible(SceneAudio phase) { return sceneVolume(phase) > 0.f; }
 
 void silenceVanillaMenu() {
     if (sceneAudio != SceneAudio::Menu) return;
@@ -117,11 +143,14 @@ std::vector<Clip> downloadedCatalog() {
     return entries;
 }
 
+class Player;
+
 // A separate FMOD mixer keeps Geometry Dash's own scene cleanup/stopMusic calls
 // from stopping Music Rooms when it swaps scenes.
 class MusicBus final : public CCNode {
     FMOD::System* m_system = nullptr;
     std::vector<FMOD::Sound*> m_retired;
+    std::vector<Player*> m_players;
 public:
     static MusicBus& get() {
         static auto* singleton = [] {
@@ -146,18 +175,9 @@ public:
     }
     bool canOpen() const { return m_retired.size() < 4; }
     void retire(FMOD::Sound* sound) { if (sound) m_retired.push_back(sound); }
-    void update(float) override {
-        if (m_system) m_system->update();
-        std::erase_if(m_retired, [](auto sound) {
-            FMOD_OPENSTATE state = FMOD_OPENSTATE_ERROR;
-            bool diskBusy = false;
-            auto result = sound->getOpenState(&state,nullptr,nullptr,&diskBusy);
-            if (result == FMOD_ERR_INVALID_HANDLE) return true;
-            if (diskBusy || (state != FMOD_OPENSTATE_READY && state != FMOD_OPENSTATE_ERROR && state != FMOD_OPENSTATE_PLAYING)) return false;
-            sound->release();
-            return true;
-        });
-    }
+    void add(Player* player) { m_players.push_back(player); }
+    void remove(Player* player) { std::erase(m_players,player); }
+    void update(float dt) override;
 };
 
 class Player {
@@ -165,15 +185,24 @@ class Player {
     FMOD::Channel* m_channel = nullptr;
     ByteVector m_bytes;
     bool m_network = false;
+    float m_level = 0.f, m_fromLevel = 0.f, m_goalLevel = 0.f, m_ramp = 0.f, m_elapsed = 0.f;
 
     bool validChannel() const {
         FMOD::Sound* current = nullptr;
         return m_channel && m_channel->getCurrentSound(&current) == FMOD_OK && current == m_sound;
     }
-    bool start(FMOD::System* system) { return m_sound && system && system->playSound(m_sound,nullptr,true,&m_channel) == FMOD_OK; }
+    bool start(FMOD::System* system) {
+        if (!m_sound || !system || system->playSound(m_sound,nullptr,true,&m_channel) != FMOD_OK) return false;
+        m_level = m_fromLevel = m_goalLevel = m_ramp = m_elapsed = 0.f;
+        m_channel->setVolume(0.f);
+        return true;
+    }
 public:
     enum class Opening { Pending, Ready, Error };
-    ~Player() { clear(); }
+    Player() { MusicBus::get().add(this); }
+    Player(Player const&) = delete;
+    Player& operator=(Player const&) = delete;
+    ~Player() { MusicBus::get().remove(this); clear(); }
     void clear() {
         if (validChannel()) m_channel->stop();
         if (m_sound) {
@@ -184,6 +213,7 @@ public:
         m_channel = nullptr;
         m_bytes.clear();
         m_network = false;
+        m_level = m_fromLevel = m_goalLevel = m_ramp = m_elapsed = 0.f;
     }
     bool active() const {
         bool playing = false;
@@ -256,14 +286,23 @@ public:
     }
     void set(float volume, bool pause) {
         if (!validChannel()) return;
-        const bool silent = pause || volume <= 0.f;
-        if (silent) {
-            m_channel->setPaused(true);
-            m_channel->setVolume(0.f);
-        } else {
-            m_channel->setVolume(volume);
-            m_channel->setPaused(false);
-        }
+        const float target = pause ? 0.f : std::clamp(volume,0.f,1.f);
+        if (std::abs(target-m_goalLevel) < .0001f) return;
+        m_fromLevel = m_level;
+        m_goalLevel = target;
+        m_elapsed = 0.f;
+        m_ramp = Mod::get()->getSettingValue<bool>("smooth-scenes") ? (target == 0.f ? .11f : .23f) : 0.f;
+        if (target > 0.f) m_channel->setPaused(false);
+        else if (m_level == 0.f) m_channel->setPaused(true);
+        if (!m_ramp) rampStep(0);
+    }
+    void rampStep(float dt) {
+        if (m_level == m_goalLevel || !validChannel()) return;
+        m_elapsed += std::max(0.f,dt);
+        const float t = m_ramp ? std::min(1.f,m_elapsed/m_ramp) : 1.f;
+        m_level = t >= 1.f ? m_goalLevel : std::lerp(m_fromLevel,m_goalLevel,t*t*(3.f-2.f*t));
+        m_channel->setVolume(m_level);
+        if (t >= 1.f && m_goalLevel == 0.f) m_channel->setPaused(true);
     }
     void synchronize(unsigned target, bool force) {
         if (!validChannel()) return;
@@ -278,6 +317,20 @@ public:
         return !m_network && start(MusicBus::get().system());
     }
 };
+
+void MusicBus::update(float dt) {
+    for (auto player : m_players) player->rampStep(dt);
+    if (m_system) m_system->update();
+    std::erase_if(m_retired, [](auto sound) {
+        FMOD_OPENSTATE state = FMOD_OPENSTATE_ERROR;
+        bool diskBusy = false;
+        auto result = sound->getOpenState(&state,nullptr,nullptr,&diskBusy);
+        if (result == FMOD_ERR_INVALID_HANDLE) return true;
+        if (diskBusy || (state != FMOD_OPENSTATE_READY && state != FMOD_OPENSTATE_ERROR && state != FMOD_OPENSTATE_PLAYING)) return false;
+        sound->release();
+        return true;
+    });
+}
 
 class LocalMusic : public CCNode {
     std::vector<Clip> m_bag;
@@ -428,6 +481,10 @@ int retrySeconds(web::WebResponse const& response, matjson::Value const& body) {
     }
     return std::clamp(seconds, 0, 120);
 }
+bool transientAudioResponse(int code) {
+    return code <= 0 || code == 408 || code == 410 || code == 429 ||
+        code == 500 || code == 502 || code == 503 || code == 504;
+}
 void checkExpired(web::WebResponse const& response, std::string const& used) {
     if (response.code() == 401 && !used.empty() && used == token) unlinkExpired();
 }
@@ -449,6 +506,82 @@ void loadProfile() {
     });
 }
 
+CCTexture2D* playerArtwork(std::string const& url) {
+    struct Cache {
+        std::string url;
+        Ref<CCTexture2D> texture;
+        unsigned generation = 0;
+        bool pending = false;
+        Clock::time_point after {};
+    };
+    static auto& cache = *new Cache();
+    const auto valid = !token.empty() && url.size() <= 1500 && url.starts_with("https://");
+    const auto next = valid ? url : std::string();
+    if (cache.url != next) {
+        cache.url = next; cache.texture = nullptr; cache.pending = false; cache.after = {};
+        ++cache.generation;
+    }
+    if (!cache.url.empty() && !cache.texture && !cache.pending && cache.after <= Clock::now()) {
+        cache.pending = true;
+        getWithParams("/cover",true,8,{{"url",cache.url}},[generation=cache.generation,used=token](web::WebResponse reply) {
+            if (generation != cache.generation) return;
+            cache.pending = false;
+            cache.after = Clock::now()+std::chrono::seconds(30);
+            if (used != token || !reply.ok()) return;
+            auto bytes = std::move(reply).data();
+            if (auto texture = mr::skin::decodeImage(bytes)) {
+                cache.texture = texture;
+                texture->release();
+            }
+        });
+    }
+    return cache.texture.data();
+}
+
+bool warmupWindow(unsigned position, unsigned length) {
+    // Long tracks are warmed closer to the transition so the cached audio is still fresh.
+    return length <= 240'000 || position + 90'000 >= length;
+}
+
+class UpcomingAudio {
+    std::string m_key;
+    unsigned m_generation = 0, m_attempts = 0;
+    bool m_pending = false, m_supported = true;
+    Clock::time_point m_notBefore {}, m_started {}, m_hintUntil {};
+public:
+    void reset() {
+        ++m_generation;
+        m_key.clear();
+        m_attempts = 0;
+        m_hintUntil = {};
+    }
+    bool warming() const {
+        const auto now = Clock::now();
+        return !m_key.empty() && (now < m_hintUntil || (m_pending && now-m_started > std::chrono::milliseconds(450)));
+    }
+    void consider(std::string endpoint, std::string key, bool eligible) {
+        if (key != m_key) { reset(); m_key = std::move(key); }
+        auto now = Clock::now();
+        if (!eligible || !m_supported || m_key.empty() || token.empty() ||
+            m_pending || m_attempts >= 3 || now < m_notBefore) return;
+        m_pending = true;
+        m_started = now;
+        ++m_attempts;
+        m_notBefore = now + std::chrono::seconds(8);
+        auto body = matjson::Value::object();
+        body["track"] = m_key;
+        post(std::move(endpoint),std::move(body),true,[this,generation=m_generation,used=token](web::WebResponse response) {
+            m_pending = false;
+            auto data = response.json().unwrapOrDefault();
+            if (response.code() == 404 && stringAt(data,"code").empty()) m_supported = false;
+            if (generation != m_generation || used != token) return;
+            if (response.ok()) m_hintUntil = Clock::now()+std::chrono::seconds(2);
+            if (response.ok() || !transientAudioResponse(response.code())) m_attempts = 3;
+            m_notBefore = std::max(m_notBefore,Clock::now()+std::chrono::seconds(retrySeconds(response,data)));
+        },10);
+    }
+};
+
 // An EdgaBot stream has the same lifetime as the listening session, not the popup
 // or game scene. The stream starts at a server-aligned MP3 frame.
 class StreamPlayback {
@@ -459,9 +592,9 @@ class StreamPlayback {
     std::string m_endpoint, m_key, m_ticket, m_notice;
     uint64_t m_generation = 0;
     unsigned m_base = 0, m_from = 0, m_duration = 0, m_lastPosition = 0;
-    int m_prepares = 0;
-    bool m_buffered = false;
-    Clock::time_point m_after {}, m_starvingSince {}, m_playSince {};
+    int m_prepares = 0, m_recoveries = 0;
+    bool m_buffered = false, m_roomRefresh = false;
+    Clock::time_point m_after {}, m_starvingSince {}, m_playSince {}, m_noticeAt {};
 
     void stopNetwork() {
         if (m_relay) m_relay->stop();
@@ -474,20 +607,48 @@ class StreamPlayback {
         m_after = Clock::now() + std::chrono::seconds(wait);
         stopNetwork();
     }
-    void fallback() {
-        if (m_ticket.empty()) { fail("No se pudo abrir el audio. Puedes reintentar.",4); return; }
+    void finish(bool shared) {
+        stopNetwork();
+        m_stage = Stage::Done;
+        m_roomRefresh = shared;
+        m_notice.clear();
+    }
+    void reconnect(std::string why, int wait, bool shared) {
+        m_roomRefresh = shared;
+        if (m_recoveries >= 3) { fail(std::move(why),wait); return; }
+        stopNetwork();
+        const auto delay = std::max(wait,2 << m_recoveries);
+        ++m_recoveries;
+        m_prepares = 0;
+        m_from = m_lastPosition;
+        m_starvingSince = {};
+        m_buffered = false;
+        m_stage = Stage::Delay;
+        m_after = Clock::now() + std::chrono::seconds(delay);
+        m_notice = "Reconectando el audio...";
+    }
+    void responseFailure(web::WebResponse const& response, matjson::Value const& data, bool shared) {
+        auto message = responseError(response,data);
+        auto wait = retrySeconds(response,data);
+        if (transientAudioResponse(response.code())) {
+            if (response.code() == 429) wait = std::max(wait,5);
+            reconnect(std::move(message),wait,shared);
+        } else fail(std::move(message),wait);
+    }
+    void fallback(bool shared) {
+        if (m_ticket.empty()) { reconnect("No se pudo abrir el audio. Puedes reintentar.",4,shared); return; }
         stopNetwork();
         m_stage = Stage::Buffered;
         m_notice = "Abriendo el audio en modo compatible...";
-        getWithParams("/audio/stream/" + m_ticket, false, 50, {}, [this, generation=m_generation](web::WebResponse response) {
+        getWithParams("/audio/stream/" + m_ticket, false, 50, {}, [this, generation=m_generation,shared](web::WebResponse response) {
             if (generation != m_generation) return;
             if (!response.ok()) {
                 auto body = response.json().unwrapOrDefault();
-                fail(responseError(response,body),retrySeconds(response,body));
+                responseFailure(response,body,shared);
                 return;
             }
             if (!m_output.bytes(std::move(response).data())) {
-                fail("El juego no pudo leer el audio. Prueba otra pista o reintenta.",4);
+                reconnect("El juego no pudo leer el audio. Prueba otra pista o reintenta.",4,shared);
                 return;
             }
             m_stage = Stage::Ready;
@@ -496,15 +657,15 @@ class StreamPlayback {
             m_notice.clear();
         });
     }
-    void prepare(unsigned position) {
+    void prepare(unsigned position, bool shared) {
         if (token.empty()) { fail("Vincula tu cuenta de EdgaBot para escuchar."); return; }
         m_stage = Stage::Preparing;
-        m_notice = "Preparando el audio...";
+        m_notice = m_recoveries ? "Reconectando el audio..." : "Preparando el audio...";
         ++m_prepares;
         auto body = matjson::Value::object();
         body["track"] = m_key;
         body["position"] = static_cast<int64_t>(position);
-        post(m_endpoint,std::move(body),true,[this,generation=m_generation,used=token](web::WebResponse response) {
+        post(m_endpoint,std::move(body),true,[this,generation=m_generation,used=token,shared,position](web::WebResponse response) {
             if (generation != m_generation) return;
             auto data = response.json().unwrapOrDefault();
             if (response.code() == 202) {
@@ -520,13 +681,17 @@ class StreamPlayback {
             if (!response.ok()) {
                 checkExpired(response,used);
                 if (response.code() == 409 && stringAt(data,"code") == "GEODE_TRACK_CHANGED") {
+                    m_roomRefresh = shared;
                     m_stage = Stage::Delay;
                     m_after = Clock::now() + std::chrono::seconds(2);
                     m_notice = "La pista de la sala cambio. Actualizando...";
                     if (m_prepares >= 3) fail("La sala cambio de pista. Pulsa Reintentar.");
+                } else if (response.code() == 422 && stringAt(data,"code") == "GEODE_AUDIO_ENDED") {
+                    m_lastPosition = position;
+                    finish(shared);
                 } else if (response.code() == 404 && stringAt(data,"code").empty()) {
                     fail("El servidor debe actualizar el puente de Music Rooms.");
-                } else fail(responseError(response,data),retrySeconds(response,data));
+                } else responseFailure(response,data,shared);
                 return;
             }
             m_ticket = stringAt(data,"ticket");
@@ -538,9 +703,9 @@ class StreamPlayback {
             m_lastPosition = m_base;
             m_stage = Stage::Opening;
             m_after = Clock::now() + std::chrono::seconds(11);
-            m_notice = "Conectando al audio...";
+            m_notice = m_recoveries ? "Reconectando el audio..." : "Conectando al audio...";
             m_relay = mr::AudioRelay::start(m_ticket);
-            if (!m_relay || !m_output.network(m_relay->url())) fallback();
+            if (!m_relay || !m_output.network(m_relay->url())) fallback(shared);
         },13);
     }
 public:
@@ -548,10 +713,10 @@ public:
         ++m_generation;
         stopNetwork();
         m_stage = Stage::Idle;
-        m_after = m_starvingSince = m_playSince = {};
+        m_after = m_starvingSince = m_playSince = m_noticeAt = {};
         m_notice.clear(); m_ticket.clear(); m_key.clear(); m_endpoint.clear();
-        m_prepares = 0; m_base = m_from = m_duration = m_lastPosition = 0;
-        m_buffered = false;
+        m_prepares = m_recoveries = 0; m_base = m_from = m_duration = m_lastPosition = 0;
+        m_buffered = m_roomRefresh = false;
     }
     void select(std::string endpoint, std::string key, unsigned position, unsigned duration) {
         reset();
@@ -560,6 +725,7 @@ public:
         m_from = m_lastPosition = position;
         m_duration = duration;
         m_stage = Stage::Selected;
+        m_noticeAt = Clock::now()+std::chrono::milliseconds(750);
     }
     void seek(unsigned position) {
         if (m_key.empty()) return;
@@ -567,20 +733,25 @@ public:
     }
     void retry(unsigned position) {
         if (m_key.empty()) return;
-        if (m_stage == Stage::Failed && m_after > Clock::now()) return;
+        if ((m_stage == Stage::Failed || m_stage == Stage::Delay) && m_after > Clock::now()) return;
         if (m_stage == Stage::Preparing || m_stage == Stage::Opening || m_stage == Stage::Buffered) return;
         seek(position);
     }
     bool ready() const { return m_stage == Stage::Ready; }
     bool ended() const { return m_stage == Stage::Done; }
     bool failed() const { return m_stage == Stage::Failed; }
+    bool quietLoading() const {
+        return !m_recoveries && Clock::now() < m_noticeAt &&
+            (m_stage == Stage::Selected || m_stage == Stage::Preparing || m_stage == Stage::Opening);
+    }
     bool matches(std::string const& key) const { return !key.empty() && key == m_key; }
-    bool settled() const { return ready() && Clock::now()-m_playSince > std::chrono::seconds(5); }
+    bool takeRoomRefresh() { return std::exchange(m_roomRefresh,false); }
     unsigned position() const {
         if (m_stage == Stage::Ready && m_output.active()) return m_base+m_output.position();
         return m_lastPosition;
     }
     std::string notice() const {
+        if (quietLoading()) return {};
         if (m_stage == Stage::Failed && m_after > Clock::now()) {
             auto seconds = std::chrono::ceil<std::chrono::seconds>(m_after-Clock::now()).count();
             return fmt::format("{} ({} s)",m_notice,seconds);
@@ -590,7 +761,10 @@ public:
     void apply(bool playing) { m_output.set(sceneVolume(),!playing); }
     void tick(bool playing, bool allowed, unsigned alignPosition, bool shared) {
         if ((m_stage == Stage::Selected || m_stage == Stage::Delay) && playing && allowed && m_after <= Clock::now()) {
-            prepare(shared ? alignPosition : m_from);
+            if (shared && m_duration && alignPosition+350 >= m_duration) {
+                m_lastPosition = alignPosition;
+                finish(true);
+            } else prepare(shared ? alignPosition : m_from,shared);
         }
         if (m_stage == Stage::Opening) {
             switch (m_output.pollOpen()) {
@@ -598,44 +772,66 @@ public:
                     m_stage = Stage::Ready; m_playSince = Clock::now(); m_notice.clear();
                     break;
                 case Player::Opening::Pending:
-                    if (m_after <= Clock::now()) fallback();
+                    if (m_after <= Clock::now()) fallback(shared);
                     break;
-                default: fallback(); break;
+                default: fallback(shared); break;
             }
         }
         if (m_stage != Stage::Ready) return;
-        if (m_buffered && shared && playing && allowed && m_lastPosition == m_base && alignPosition > m_base+2000) {
-            m_output.synchronize(alignPosition-m_base,true);
-            m_lastPosition = alignPosition;
+        if (m_buffered && playing && allowed) {
+            m_buffered = false;
+            if (shared && alignPosition > m_base+1200) {
+                m_output.synchronize(alignPosition-m_base,true);
+                m_lastPosition = alignPosition;
+            }
         }
         apply(playing && allowed);
         if (!playing || !allowed) { m_starvingSince = {}; return; }
         if (m_output.active()) {
-            m_lastPosition = m_base+m_output.position();
+            m_lastPosition = std::max(m_lastPosition,m_base+m_output.position());
+            if (m_lastPosition > m_base+20'000 && Clock::now()-m_playSince > std::chrono::seconds(20)) m_recoveries = 0;
             if (m_output.starving()) {
                 if (m_starvingSince == Clock::time_point{}) m_starvingSince = Clock::now();
                 if (Clock::now()-m_starvingSince > std::chrono::seconds(10))
-                    fail("El audio perdio la conexion. Puedes reintentar.",4);
+                    reconnect("El audio perdio la conexion. Puedes reintentar.",4,shared);
             } else m_starvingSince = {};
         } else {
             if (Clock::now()-m_playSince < std::chrono::seconds(2)) return;
-            if (m_duration && m_lastPosition + 8000 < m_duration)
-                fail("La transmision termino antes de tiempo. Puedes reintentar.",4);
-            else {
-                stopNetwork();
-                m_stage = Stage::Done;
-            }
+            const auto tolerance = std::clamp(m_duration/12,750u,8000u);
+            const bool roomAtEnd = shared && m_duration && alignPosition+1000 >= m_duration;
+            const bool early = m_duration && m_lastPosition+tolerance < m_duration;
+            if (!roomAtEnd && (early || (m_relay && m_relay->interrupted())))
+                reconnect("No se pudo recuperar el audio. Puedes reintentar.",4,shared);
+            else finish(shared);
         }
     }
 };
 
 class RoomSession : public CCNode {
     StreamPlayback m_audio;
+    UpcomingAudio m_upcoming;
     unsigned m_session = 0, m_control = 0;
-    bool m_polling = false, m_busy = false, m_align = false, m_needsResync = false;
-    Clock::time_point m_sample = Clock::now(), m_pollAfter {}, m_mutedAt {};
-    std::string m_connectionNotice;
+    bool m_polling = false, m_busy = false, m_align = false, m_needsResync = false, m_audible = false;
+    Clock::time_point m_sample = Clock::now(), m_pollAfter {}, m_pollStarted {}, m_pollBackoff {}, m_mutedAt {};
+    std::string m_connectionNotice, m_actionNotice;
+    Clock::time_point m_actionUntil {};
+    std::string m_savedRoom, m_savedName;
     bool m_unavailable = false;
+
+    void rememberRoom(std::string id, std::string name = {}) {
+        if (id == m_savedRoom && name == m_savedName) return;
+        m_savedRoom = std::move(id);
+        m_savedName = std::move(name);
+        auto data = matjson::Value::object();
+        data["id"] = m_savedRoom;
+        data["name"] = m_savedName;
+        Mod::get()->setSavedValue(mr::save::lastRoom,data);
+    }
+
+    bool quickPoll() const {
+        const auto length = duration();
+        return playing() && length && position()+4500 >= length;
+    }
 
     void decode(web::WebResponse const& response) {
         auto body = response.json().unwrapOrDefault();
@@ -646,7 +842,11 @@ class RoomSession : public CCNode {
                 m_connectionNotice = "La sala publica ya no esta disponible.";
                 return;
             }
-            if (response.code() == 429) m_pollAfter = Clock::now() + std::chrono::seconds(std::max(4,retrySeconds(response,body)));
+            const auto retry = retrySeconds(response,body);
+            if (transientAudioResponse(response.code())) {
+                m_pollBackoff = Clock::now() + std::chrono::seconds(std::max(4,retry));
+                m_pollAfter = std::max(m_pollBackoff,m_pollAfter);
+            }
             return;
         }
         auto oldKey = stringAt(track(),"key");
@@ -655,9 +855,11 @@ class RoomSession : public CCNode {
         snapshot = valueAt(body,"room");
         m_sample = Clock::now();
         m_connectionNotice.clear();
+        if (stringAt(snapshot,"id") == roomId)
+            rememberRoom(roomId,mr::save::limit(stringAt(snapshot,"name"),340));
         const auto current = position();
         if (m_audio.matches(oldKey) && oldKey == stringAt(track(),"key") &&
-            (oldPlaying != playing() || prior + 4800 < current || current + 4800 < prior)) m_align = true;
+            (oldPlaying != playing() || prior + 4000 < current || current + 2200 < prior)) m_align = true;
     }
 public:
     std::string roomId;
@@ -675,17 +877,31 @@ public:
     matjson::Value state() const { return valueAt(snapshot,"state"); }
     matjson::Value track() const { return valueAt(state(),"track"); }
     bool playing() const { return stringAt(state(),"status") == "playing"; }
+    void restoreBookmark() {
+        auto data = Mod::get()->getSavedValue<matjson::Value>(mr::save::lastRoom);
+        auto id = stringAt(data,"id");
+        if (!mr::save::roomId(id)) return;
+        m_savedRoom = std::move(id);
+        m_savedName = mr::save::limit(stringAt(data,"name"),340);
+    }
+    bool hasBookmark() const { return !m_savedRoom.empty(); }
+    std::string const& bookmarkName() const { return m_savedName; }
+    void joinBookmark() { if (hasBookmark() && !token.empty()) join(m_savedRoom); }
     bool audioError() const { return m_audio.failed() || (!m_connectionNotice.empty() && (!m_audio.ready() || m_needsResync)); }
     bool hasAudio() const { return m_audio.ready(); }
     std::string status() const {
+        if (!m_actionNotice.empty() && m_actionUntil > Clock::now()) return m_actionNotice;
         if (m_unavailable) return "Esta pista no se puede reproducir en el mod.";
         auto audio = m_audio.notice();
         if (!audio.empty()) return audio;
-        if (!m_connectionNotice.empty()) return m_connectionNotice;
+        if (!m_connectionNotice.empty() && (!m_audio.ready() || m_needsResync)) return m_connectionNotice;
         if (roomId.empty()) return {};
-        if (m_audio.ready()) return playing() ? "Audio sincronizado con la sala." : "La sala esta en pausa.";
+        if (m_audio.ready()) return playing()
+            ? (m_upcoming.warming() ? "Preparando la siguiente pista..." : "Audio sincronizado con la sala.")
+            : "La sala esta en pausa.";
+        if (m_audio.quietLoading()) return {};
         const auto duration = this->duration();
-        if (duration && position()+1000 >= duration) return "Esperando la siguiente pista...";
+        if (m_audio.ended() || (duration && position()+1000 >= duration)) return "Esperando la siguiente pista...";
         return "Esperando el audio de la sala...";
     }
     unsigned position() const {
@@ -696,24 +912,26 @@ public:
     unsigned duration() const {
         return static_cast<unsigned>(std::clamp<int64_t>(track().get<int64_t>("durationMs").unwrapOrDefault(),0,86'400'000));
     }
-    void muteUnlessAllowed() { m_audio.apply(playing() && audible(sceneAudio) && roomSelected && !m_needsResync); }
-    void leave() {
+    void leave(bool forgetBookmark = true) {
         ++m_session;
-        m_polling = m_busy = m_align = m_unavailable = m_needsResync = false;
-        m_pollAfter = m_mutedAt = {};
-        roomId.clear(); m_connectionNotice.clear();
+        m_polling = m_busy = m_align = m_unavailable = m_needsResync = m_audible = false;
+        m_pollAfter = m_pollStarted = m_pollBackoff = m_mutedAt = {};
+        roomId.clear(); m_connectionNotice.clear(); m_actionNotice.clear();
         snapshot = matjson::Value();
         m_audio.reset();
+        m_upcoming.reset();
+        if (forgetBookmark) rememberRoom({});
         roomSelected = false;
         LocalMusic::get().apply();
     }
     void join(std::string id) {
-        if (id.empty()) return;
+        if (!mr::save::roomId(id)) return;
         if (roomId == id) { retry(); return; }
-        leave();
+        leave(id != m_savedRoom);
         roomId = std::move(id);
         roomSelected = true;
-        if (!audible(sceneAudio)) m_mutedAt = Clock::now();
+        m_audible = audible(sceneAudio);
+        if (!m_audible) m_mutedAt = Clock::now();
         silenceVanillaMenu();
         LocalMusic::get().apply();
         m_connectionNotice = "Conectando con la sala...";
@@ -722,12 +940,15 @@ public:
     void retry() {
         if (roomId.empty()) return;
         m_audio.retry(position());
-        if (m_pollAfter <= Clock::now() || m_connectionNotice.empty()) poll();
+        poll(true);
     }
-    void poll() {
-        if (roomId.empty() || m_polling || m_busy) return;
+    void poll(bool urgent = false) {
+        const auto now = Clock::now();
+        if (roomId.empty() || m_polling || m_busy || now < m_pollBackoff ||
+            (urgent && now-m_pollStarted < std::chrono::milliseconds(1500))) return;
         m_polling = true;
-        m_pollAfter = Clock::now()+std::chrono::seconds(audible(sceneAudio) ? 4 : 12);
+        m_pollStarted = now;
+        m_pollAfter = now+std::chrono::milliseconds(m_audible ? (quickPoll() ? 1500 : 4000) : 12'000);
         getWithParams("/rooms/"+roomId,false,11,{},[this,generation=m_session,sequence=m_control](web::WebResponse reply) {
             if (generation != m_session) return;
             m_polling = false;
@@ -736,28 +957,28 @@ public:
             if (reply.ok() && m_needsResync) { m_needsResync = false; m_align = true; }
         });
     }
-    void phaseChanged(SceneAudio previous) {
+    void refreshOutput() {
         if (roomId.empty()) return;
-        if (!audible(sceneAudio)) {
-            if (audible(previous)) m_mutedAt = Clock::now();
-        } else if (!audible(previous)) {
-            // Short toggles keep the same channel. Align only if the room has
-            // played far ahead while we were inside the level/editor.
-            if (m_mutedAt == Clock::time_point{} || Clock::now()-m_mutedAt > std::chrono::seconds(4)) {
-                m_align = true;
-                if (Clock::now()-m_sample > std::chrono::seconds(5)) {
-                    m_needsResync = true;
-                    poll();
+        const auto now = Clock::now();
+        if (const auto allowed = audible(sceneAudio); allowed != m_audible) {
+            m_audible = allowed;
+            if (!allowed) m_mutedAt = now;
+            else {
+                if (now-m_mutedAt > std::chrono::milliseconds(2200)) m_align = true;
+                if (now-m_sample > std::chrono::seconds(5)) {
+                    m_align = m_needsResync = true;
+                    m_pollAfter = now;
+                    poll(true);
                 }
+                m_mutedAt = {};
             }
-            m_mutedAt = {};
         }
-        // Paused -> Menu is audible -> audible: no reload, no new prepare.
-        muteUnlessAllowed();
+        m_audio.apply(playing() && m_audible && !m_needsResync);
     }
     void control(std::string action, std::string query = {}, unsigned value = 0) {
         if (roomId.empty() || token.empty() || m_busy) return;
         m_busy = true;
+        m_actionNotice.clear();
         ++m_control;
         auto body = matjson::Value::object();
         body["action"] = action;
@@ -771,49 +992,66 @@ public:
                 if (action == "seek" || action == "previous") m_align = true;
             } else {
                 checkExpired(reply,used);
-                m_connectionNotice = responseError(reply,reply.json().unwrapOrDefault());
+                m_actionNotice = responseError(reply,reply.json().unwrapOrDefault());
+                m_actionUntil = Clock::now()+std::chrono::seconds(5);
             }
         },15);
     }
     void tick(float) {
         if (roomId.empty()) return;
         if (m_pollAfter <= Clock::now()) poll();
+        else if (m_audible && quickPoll()) poll(true);
         auto now = track();
         auto key = stringAt(now,"key");
         m_unavailable = now.get<bool>("stream").unwrapOrDefault() || (!key.empty() && stringAt(now,"provider").empty());
-        if (key.empty() || m_unavailable) { m_audio.reset(); return; }
+        if (key.empty() || m_unavailable) { m_audio.reset(); m_upcoming.reset(); return; }
         auto target = position();
         auto length = duration();
-        if (!m_audio.matches(key) && (!length || target+900 < length))
-            m_audio.select("/rooms/"+roomId+"/audio/prepare",key,target,length);
-        if (m_align && audible(sceneAudio) && !m_needsResync) {
+        const auto endpoint = "/rooms/"+roomId+"/audio/";
+        if (!m_audio.matches(key)) m_audio.select(endpoint+"prepare",key,target,length);
+        if (m_align && m_audible && !m_needsResync) {
             m_align = false;
             const auto local = m_audio.position();
-            if (m_audio.ready() && (target > local+3200 || local > target+3200)) m_audio.seek(target);
-            else if (m_audio.ended() && (!length || target+8000 < length)) m_audio.seek(target);
+            if (m_audio.ready() && (target > local+2200 || local > target+2200)) m_audio.seek(target);
         }
         // Recover a room loop over the same track without requesting anything
         // while its previous ending is still the current authoritative state.
-        if (m_audio.ended() && m_audio.position() > target+8000 && target+8000 < length) m_audio.seek(target);
-        m_audio.tick(playing(),sceneVolume()>0.f && !m_needsResync,target,true);
+        if (m_audio.ended() && m_audio.position() > target+2200 && (!length || target+350 < length)) m_audio.seek(target);
+        m_audio.tick(playing(),m_audible && !m_needsResync,target,true);
+        if (m_audio.takeRoomRefresh()) poll(true);
+        m_upcoming.consider(endpoint+"prefetch",stringAt(state(),"nextAudioKey"),
+            playing() && m_audible && !m_needsResync && m_audio.ready() && warmupWindow(target,length));
     }
 };
 
 // Personal listening has no server room and no shared playback mutations.
 class PersonalSession : public CCNode {
     StreamPlayback m_audio;
+    UpcomingAudio m_upcoming;
     std::vector<matjson::Value> m_queue;
     size_t m_index = 0;
-    bool m_paused = false;
-    void choose(size_t index) {
-        if (index >= m_queue.size()) return;
+    bool m_paused = false, m_restoreOnMenu = false;
+    unsigned m_savedPosition = 0;
+    Clock::time_point m_checkpointAt {};
+
+    void saveQueue() const {
+        auto queue = matjson::Value::array();
+        for (auto const& item : m_queue) queue.push(item);
+        Mod::get()->setSavedValue(mr::save::personalQueue,queue);
+    }
+    void choose(size_t index, unsigned position = 0, bool paused = false) {
+        if (index >= m_queue.size() || token.empty()) return;
+        m_restoreOnMenu = false;
         m_index = index;
-        m_paused = false;
+        m_paused = paused;
         personalSelected = true;
         RoomSession::getInstance().leave();
-        m_audio.select("/personal/audio/prepare",stringAt(track(),"key"),0,duration());
+        const auto size = duration();
+        m_savedPosition = size > 300 ? std::min(position,size-300) : position;
+        m_audio.select("/personal/audio/prepare",stringAt(track(),"key"),m_savedPosition,size);
         LocalMusic::get().apply();
         silenceVanillaMenu();
+        checkpoint();
     }
 public:
     bool loop = true;
@@ -830,6 +1068,37 @@ public:
     matjson::Value track() const { return m_index < m_queue.size() ? m_queue[m_index] : matjson::Value(); }
     std::vector<matjson::Value> const& queue() const { return m_queue; }
     size_t index() const { return m_index; }
+    void restore(bool roomWasActive) {
+        auto mod = Mod::get();
+        auto saved = mod->getSavedValue<matjson::Value>(mr::save::personalState);
+        auto queue = mod->getSavedValue<matjson::Value>(mr::save::personalQueue).asArray().unwrapOrDefault();
+        const auto wanted = saved.get<size_t>("index").unwrapOrDefault();
+        bool matched = false;
+        for (size_t i=0; i<queue.size() && i<mr::save::queueLimit; ++i) {
+            auto item = mr::save::track(queue[i]);
+            if (stringAt(item,"key").empty()) continue;
+            if (i == wanted) { m_index = m_queue.size(); matched = true; }
+            m_queue.push_back(std::move(item));
+        }
+        if (matched) m_savedPosition = static_cast<unsigned>(std::clamp<int64_t>(saved.get<int64_t>("position").unwrapOrDefault(),0,mr::save::maxPosition));
+        loop = saved.get<bool>("loop").unwrapOr(true);
+        m_paused = saved.get<bool>("paused").unwrapOrDefault();
+        m_restoreOnMenu = matched && !roomWasActive && !token.empty() && saved.get<bool>("active").unwrapOrDefault();
+    }
+    void resumeOnMenu() {
+        if (std::exchange(m_restoreOnMenu,false)) choose(m_index,m_savedPosition,m_paused);
+    }
+    void checkpoint() {
+        if (personalSelected) m_savedPosition = m_audio.position();
+        auto data = matjson::Value::object();
+        data["index"] = static_cast<int64_t>(m_index);
+        data["position"] = static_cast<int64_t>(m_savedPosition);
+        data["paused"] = m_paused;
+        data["loop"] = loop;
+        data["active"] = !token.empty() && (m_restoreOnMenu || (personalSelected && !m_audio.ended()));
+        Mod::get()->setSavedValue(mr::save::personalState,data);
+        m_checkpointAt = Clock::now()+std::chrono::seconds(15);
+    }
     bool playing() const { return personalSelected && !m_paused && m_audio.ready(); }
     bool failed() const { return m_audio.failed(); }
     unsigned position() const { return m_audio.position(); }
@@ -839,22 +1108,32 @@ public:
         if (!notice.empty()) return notice;
         if (m_audio.ended()) return "Fin de la cola.";
         if (m_paused) return "Reproduccion personal en pausa.";
-        return m_audio.ready() ? "Reproduccion personal." : "Preparando el audio personal...";
+        if (m_audio.quietLoading()) return {};
+        return m_audio.ready() ? (m_upcoming.warming() ? "Preparando la siguiente pista..." : "Reproduccion personal.")
+            : "Preparando el audio personal...";
     }
     void apply() { m_audio.apply(personalSelected && !m_paused && audible(sceneAudio)); }
     void stop() {
-        m_paused = false;
+        if (personalSelected) m_savedPosition = m_audio.position();
+        m_restoreOnMenu = false;
         m_audio.reset();
+        m_upcoming.reset();
         personalSelected = false;
+        if (!m_queue.empty()) checkpoint();
         LocalMusic::get().apply();
     }
     bool enqueue(std::vector<matjson::Value> tracks, bool replace, bool playlist = false) {
-        if (tracks.empty() || tracks.size() + (replace ? 0 : m_queue.size()) > 500) return false;
+        if (tracks.empty() || tracks.size() + (replace ? 0 : m_queue.size()) > mr::save::queueLimit || token.empty()) return false;
+        for (auto& item : tracks) item = mr::save::track(item);
+        std::erase_if(tracks,[](auto const& item) { return stringAt(item,"key").empty(); });
+        if (tracks.empty()) return false;
         if (replace) { m_queue.clear(); m_index = 0; }
         if (playlist) loop = true;
         auto firstNew = m_queue.size();
         m_queue.insert(m_queue.end(),std::make_move_iterator(tracks.begin()),std::make_move_iterator(tracks.end()));
         if (replace || !personalSelected || m_audio.ended()) choose(firstNew);
+        saveQueue();
+        checkpoint();
         return true;
     }
     void select(size_t index) { choose(index); }
@@ -870,22 +1149,50 @@ public:
         else if (loop) choose(m_queue.size()-1);
         else if (personalSelected) seek(0);
     }
+    void setLoop(bool value) { loop = value; checkpoint(); }
     void seek(unsigned value) {
         auto size = duration();
         m_audio.seek(size > 300 ? std::min(value,size-300) : value);
+        checkpoint();
     }
     void toggle() {
-        if (!personalSelected || m_audio.ended()) { if (!m_queue.empty()) choose(m_index); return; }
+        if (!personalSelected) { choose(m_index,m_savedPosition); return; }
+        if (m_audio.ended()) { choose(m_index); return; }
         if (m_audio.failed()) { m_audio.retry(position()); return; }
         m_paused = !m_paused;
         apply();
+        checkpoint();
     }
     void tick(float) {
         if (!personalSelected) return;
-        m_audio.tick(!m_paused,sceneVolume()>0.f,0,false);
-        if (m_audio.ended() && (m_index+1<m_queue.size() || loop)) next();
+        if (token.empty()) {
+            // Keep the queued tracks but never start another request against a revoked device.
+            if (!m_audio.failed()) stop();
+            return;
+        }
+        const auto allowed = audible(sceneAudio);
+        m_audio.tick(!m_paused,allowed,0,false);
+        if (m_audio.ended() && (m_index+1<m_queue.size() || loop)) { next(); return; }
+        if (m_checkpointAt <= Clock::now()) checkpoint();
+        const auto following = m_index+1 < m_queue.size() ? m_index+1 : loop ? 0 : m_queue.size();
+        auto nextKey = following < m_queue.size() ? stringAt(m_queue[following],"key") : std::string();
+        if (nextKey == stringAt(track(),"key")) nextKey.clear();
+        m_upcoming.consider("/personal/audio/prefetch",std::move(nextKey),
+            !m_paused && allowed && m_audio.ready() && warmupWindow(m_audio.position(),duration()));
     }
 };
+
+void refreshPlaybackOutput() {
+    LocalMusic::get().apply();
+    RoomSession::getInstance().refreshOutput();
+    PersonalSession::getInstance().apply();
+}
+void setMasterVolume(int value) {
+    masterVolume = std::clamp(value,0,100);
+    if (masterVolume) lastAudibleVolume = masterVolume;
+    Mod::get()->setSavedValue<int64_t>(mr::save::masterVolume,masterVolume);
+    refreshPlaybackOutput();
+}
 
 void applyScene(SceneAudio phase) {
     if (sceneAudio == phase) return;
@@ -896,9 +1203,7 @@ void applyScene(SceneAudio phase) {
         if (onlineAudio()) silenceVanillaMenu();
         else LocalMusic::get().menuRequest();
     }
-    LocalMusic::get().apply();
-    RoomSession::getInstance().phaseChanged(previous);
-    PersonalSession::getInstance().apply();
+    refreshPlaybackOutput();
 }
 
 template<class T>
@@ -927,10 +1232,19 @@ public:
     void tick(float) {
         auto scene = effectiveScene();
         if (!scene) return;
-        if (sceneLayer<LevelEditorLayer>(scene)) applyScene(SceneAudio::Editor);
-        else if (auto play = sceneLayer<PlayLayer>(scene)) {
+        const auto wasPreview = std::exchange(editorPreview,false);
+        const auto previous = sceneAudio;
+        if (auto play = sceneLayer<PlayLayer>(scene)) {
             applyScene(play->m_isPaused ? SceneAudio::Paused : SceneAudio::Playing);
-        } else applyScene(SceneAudio::Menu);
+        } else if (auto editor = sceneLayer<LevelEditorLayer>(scene)) {
+            if (editor->m_playbackMode == PlaybackMode::Playing) applyScene(SceneAudio::Playing);
+            else {
+                editorPreview = editor->m_editorUI && editor->m_editorUI->m_isPlayingMusic;
+                applyScene(SceneAudio::Editor);
+            }
+        }
+        else applyScene(SceneAudio::Menu);
+        if (previous == sceneAudio && editorPreview != wasPreview) refreshPlaybackOutput();
     }
 };
 
@@ -945,7 +1259,7 @@ class Panel final : public Popup {
     CCLabelBMFont *section = nullptr, *title = nullptr, *artist = nullptr, *details = nullptr, *notice = nullptr,
         *queueTitle = nullptr, *queueCount = nullptr, *clockLeft = nullptr, *clockRight = nullptr, *volumeLabel = nullptr,
         *footerTrack = nullptr, *footerArtist = nullptr, *profileName = nullptr, *profileDetail = nullptr,
-        *repeatState = nullptr, *queuePageText = nullptr;
+        *repeatState = nullptr, *queuePageText = nullptr, *resumeName = nullptr;
     CCDrawNode *mainArt = nullptr, *heroInk = nullptr, *seekInk = nullptr;
     CCSprite *cover = nullptr, *banner = nullptr, *avatar = nullptr, *playGlyph = nullptr, *pauseGlyph = nullptr, *repeatIcon = nullptr;
     std::array<CCSprite*,3> resultGlyph {};
@@ -954,7 +1268,9 @@ class Panel final : public Popup {
     std::array<CCLabelBMFont*,3> rowTitle {}, rowMeta {};
     std::array<CCLabelBMFont*,4> queueRow {}, queueMeta {}, queueIndex {};
     CCMenuItemSpriteExtra *importBtn = nullptr, *copyBtn = nullptr, *leaveBtn = nullptr, *libraryBtn = nullptr,
-        *ncsBtn = nullptr, *idBtn = nullptr, *loopBtn = nullptr, *retryBtn = nullptr, *backBtn = nullptr, *roomAddBtn = nullptr;
+        *ncsBtn = nullptr, *idBtn = nullptr, *loopBtn = nullptr, *retryBtn = nullptr, *backBtn = nullptr, *roomAddBtn = nullptr,
+        *resumeBtn = nullptr;
+    mr::ui::QuickSettings* quickSettings = nullptr;
     std::vector<Clip> local;
     std::vector<matjson::Value> catalog, rooms;
     std::string code, pollKey, message, coverUrl, avatarUrl;
@@ -964,22 +1280,8 @@ class Panel final : public Popup {
     bool closed = false, searching = false, claiming = false, browsing = false;
     Clock::time_point nextClaim {};
 
-    static std::string shortText(std::string text, size_t maxChars) {
-        size_t offset = 0, glyphs = 0;
-        while (offset < text.size()) {
-            auto ch = static_cast<unsigned char>(text[offset]);
-            if ((ch & 0xc0) != 0x80 && glyphs++ == maxChars) return text.substr(0, offset) + "...";
-            if (ch < 0x20) text[offset] = ' ';
-            ++offset;
-        }
-        return text;
-    }
     static void put(CCLabelBMFont* label, std::string text, float width, float scale, size_t chars = 52) {
-        text = shortText(text.empty() ? " " : text, chars);
-        if (text != label->getString()) {
-            label->setString(text.c_str());
-            label->setScale(std::min(scale, width / std::max(1.f,label->getContentWidth())));
-        }
+        mr::skin::put(label,std::move(text),width,scale,chars);
     }
     static std::string time(unsigned ms) { return fmt::format("{}:{:02}", ms / 60000, (ms / 1000) % 60); }
     static std::string platform(matjson::Value const& track) {
@@ -998,41 +1300,20 @@ class Panel final : public Popup {
         m_buttonMenu->addChild(item);
         return item;
     }
-    static CCSprite* textureSprite(CCTexture2D* texture, float x, float y, float w, float h) {
-        auto const dimensions = texture->getContentSize();
-        auto cropWidth = std::min(dimensions.width, dimensions.height * w / h);
-        auto cropHeight = std::min(dimensions.height, dimensions.width * h / w);
-        if (cropWidth <= 0 || cropHeight <= 0) return nullptr;
-        auto sprite = CCSprite::createWithTexture(texture, {(dimensions.width-cropWidth)/2,(dimensions.height-cropHeight)/2,cropWidth,cropHeight});
-        if (sprite) { sprite->setScale(w / cropWidth); sprite->setPosition({x,y}); }
-        return sprite;
-    }
-    static CCTexture2D* decodeImage(ByteVector& bytes) {
-        if (bytes.empty() || bytes.size() > 2u * 1024 * 1024) return nullptr;
-        CCImage image;
-        if (!image.initWithImageData(bytes.data(), static_cast<int>(bytes.size())) ||
-            image.getWidth() < 1 || image.getHeight() < 1 || image.getWidth() > 2048 || image.getHeight() > 2048) return nullptr;
-        auto texture = new CCTexture2D();
-        if (!texture->initWithImage(&image)) { texture->release(); return nullptr; }
-        return texture;
-    }
     void loadCover(std::string url) {
-        if (url == coverUrl) return;
-        coverUrl = std::move(url);
-        if (cover) { cover->removeFromParent(); cover = nullptr; }
-        if (banner) { banner->removeFromParent(); banner = nullptr; }
-        if (coverUrl.empty() || token.empty()) return;
-        getWithParams("/cover", true, 8, {{"url", coverUrl}}, [self = Ref(this), key = coverUrl](web::WebResponse reply) {
-            if (self->closed || key != self->coverUrl || !reply.ok()) return;
-            auto bytes = std::move(reply).data();
-            auto texture = decodeImage(bytes);
-            if (!texture) return;
-            self->cover = textureSprite(texture, 159, 128, 72, 72);
-            self->banner = textureSprite(texture, 234, 126, 244, 115);
-            if (self->banner) { self->banner->setOpacity(39); self->m_mainLayer->addChild(self->banner,-2); }
-            if (self->cover) self->m_mainLayer->addChild(self->cover,1);
-            texture->release();
-        });
+        if (token.empty()) url.clear();
+        if (url != coverUrl) {
+            coverUrl = std::move(url);
+            if (cover) { cover->removeFromParent(); cover = nullptr; }
+            if (banner) { banner->removeFromParent(); banner = nullptr; }
+        }
+        if (cover || coverUrl.empty()) return;
+        auto texture = playerArtwork(coverUrl);
+        if (!texture) return;
+        cover = mr::skin::textureSprite(texture,159,128,72,72);
+        banner = mr::skin::textureSprite(texture,234,126,244,115);
+        if (banner) { banner->setOpacity(39); m_mainLayer->addChild(banner,-2); }
+        if (cover) m_mainLayer->addChild(cover,1);
     }
     void loadAvatar(std::string url) {
         if (url == avatarUrl) return;
@@ -1045,9 +1326,9 @@ class Panel final : public Popup {
         async::spawn(request.get(avatarUrl), [self = Ref(this), key = avatarUrl](web::WebResponse reply) {
             if (self->closed || key != self->avatarUrl || !reply.ok()) return;
             auto bytes = std::move(reply).data();
-            auto texture = decodeImage(bytes);
+            auto texture = mr::skin::decodeImage(bytes);
             if (!texture) return;
-            self->avatar = textureSprite(texture,365,260,22,22);
+            self->avatar = mr::skin::textureSprite(texture,365,260,22,22);
             if (self->avatar) self->m_mainLayer->addChild(self->avatar,1);
             texture->release();
         });
@@ -1083,6 +1364,10 @@ class Panel final : public Popup {
         for (size_t i = 0; i < sourceBtn.size(); ++i) visible(sourceBtn[i], mode == Mode::Personal);
         visible(importBtn, mode == Mode::Personal);
         visible(roomAddBtn, mode == Mode::Rooms && roomSelected && !codeVisible);
+        const bool showResume = mode == Mode::Rooms && !roomSelected && !codeVisible && shared.hasBookmark();
+        visible(resumeBtn,showResume);
+        resumeName->setVisible(showResume);
+        if (showResume) put(resumeName,shared.bookmarkName(),74,.40f,23);
         visible(copyBtn, codeVisible);
         visible(linkBtn, token.empty());
         visible(leaveBtn, mode == Mode::Rooms && roomSelected && !codeVisible);
@@ -1168,6 +1453,7 @@ class Panel final : public Popup {
         std::string line = !message.empty() ? message : status;
         if (line.empty()) line = !identityStatus.empty() ? identityStatus : searchView && !results() ? "No hay resultados disponibles." : "Escucha y organiza tu musica.";
         put(notice,line,192,.45f,87);
+        notice->setColor(rgb((roomSelected && shared.audioError()) || (personalSelected && personal.failed()) ? 0xe8ba8e : dim));
         put(clockLeft,time(position),31,.39f,9);
         put(clockRight,duration ? time(duration) : "--:--",36,.39f,9);
         put(volumeLabel,fmt::format("{}%", masterVolume), 25, .49f,5);
@@ -1363,6 +1649,32 @@ class Panel final : public Popup {
     void onMode(CCObject* sender) { showMode(static_cast<Mode>(static_cast<CCNode*>(sender)->getTag())); }
     void onSource(CCObject* sender) { provider = static_cast<CCNode*>(sender)->getTag(); redraw(0); }
     void onCloseButton(CCObject* sender) { onClose(sender); }
+    void closeSettings() {
+        if (!quickSettings) return;
+        quickSettings->setVisible(false);
+        m_buttonMenu->setVisible(true);
+        input->setEnabled(true);
+    }
+    void onSettings(CCObject*) {
+        if (!quickSettings) {
+            quickSettings = mr::ui::QuickSettings::create(W,H,[this] { closeSettings(); });
+            if (!quickSettings) return;
+            m_mainLayer->addChild(quickSettings,100);
+        }
+        input->unfocus();
+        input->setEnabled(false);
+        m_buttonMenu->setVisible(false);
+        quickSettings->refresh();
+        quickSettings->setVisible(true);
+    }
+    void onResumeRoom(CCObject*) {
+        auto& session = RoomSession::getInstance();
+        if (token.empty()) { message = "Vincula Discord para volver a la sala."; redraw(0); return; }
+        if (!session.hasBookmark() || roomSelected) return;
+        PersonalSession::getInstance().stop();
+        session.joinBookmark();
+        showMode(Mode::Rooms);
+    }
     void onSearch(CCObject*) {
         if (mode == Mode::Personal) { find(false); return; }
         if (mode == Mode::Rooms) { fetchRooms(); redraw(0); return; }
@@ -1429,7 +1741,10 @@ class Panel final : public Popup {
         message.clear(); browsing = false;
         auto& room = RoomSession::getInstance();
         if (roomSelected) room.control(room.playing() ? "pause" : "resume");
-        else if (personalSelected) PersonalSession::getInstance().toggle();
+        else if (personalSelected || (mode == Mode::Personal && !PersonalSession::getInstance().queue().empty())) {
+            if (token.empty()) message = "Vincula Discord para recuperar tu cola.";
+            else PersonalSession::getInstance().toggle();
+        }
         else LocalMusic::get().togglePause();
         redraw(0);
     }
@@ -1449,7 +1764,7 @@ class Panel final : public Popup {
     }
     void onLoop(CCObject*) {
         auto& session = PersonalSession::getInstance();
-        session.loop = !session.loop;
+        session.setLoop(!session.loop);
         message = session.loop ? "Repetir cola activado." : "Repetir cola desactivado.";
         redraw(0);
     }
@@ -1469,10 +1784,7 @@ class Panel final : public Popup {
         redraw(0);
     }
     void onVolume(CCObject* sender) {
-        masterVolume = std::clamp(masterVolume+static_cast<CCNode*>(sender)->getTag(),0,100);
-        LocalMusic::get().apply();
-        RoomSession::getInstance().muteUnlessAllowed();
-        PersonalSession::getInstance().apply();
+        setMasterVolume(masterVolume+static_cast<CCNode*>(sender)->getTag());
         redraw(0);
     }
     void onRetry(CCObject*) {
@@ -1489,6 +1801,7 @@ class Panel final : public Popup {
     CCSprite* fallbackArt = nullptr;
     CCMenuItemSpriteExtra *linkBtn = nullptr, *moreBtn = nullptr;
 public:
+    static bool isOpen() { return opened != nullptr; }
     static Panel* create() {
         auto panel = new Panel();
         if (panel->init()) { panel->autorelease(); return panel; }
@@ -1501,7 +1814,8 @@ public:
             pause = sceneLayer<PauseLayer>(effectiveScene());
             if (!pause) return false;
         }
-        if (!pause && !audible(sceneAudio)) return false;
+        if (!pause && sceneAudio != SceneAudio::Menu &&
+            !(sceneAudio == SceneAudio::Editor && Mod::get()->getSettingValue<bool>("play-in-editor"))) return false;
         if (auto panel = create()) {
             opened = panel;
             if (pause) pause->addChild(panel, 10'000);
@@ -1555,6 +1869,7 @@ public:
         glyph(m_mainLayer,"volume",412,43,11,dim);
         label(m_mainLayer,"VOLUMEN",439,43,.41f,dim);
         label(m_mainLayer,"F8 / Geode",335,260,.40f,dim)->setAnchorPoint({1,.5f});
+        resumeName = label(m_mainLayer," ",55,121,.4f,dim);
         heroInk = CCDrawNode::create();
         rounded(heroInk,122,91,74,74,8,0x432b61);
         m_mainLayer->addChild(heroInk,-1);
@@ -1570,6 +1885,7 @@ public:
         input->setMaxCharCount(500);
         m_mainLayer->addChild(input);
         button("",478,260,23,24,menu_selector(Panel::onCloseButton),"close",true);
+        button("Ajustes",271,260,53,20,menu_selector(Panel::onSettings));
         button("",406,260,109,26,menu_selector(Panel::onAccount),{},true);
         button("Buscar",331,220,48,20,menu_selector(Panel::onSearch));
         modeBtn[0] = button("Local",55,211,78,22,menu_selector(Panel::onMode),"music",true,0);
@@ -1586,6 +1902,7 @@ public:
         ncsBtn = button("NCS",36,87,33,18,menu_selector(Panel::onNCS));
         idBtn = button("Por ID",74,87,37,18,menu_selector(Panel::onId));
         leaveBtn = button("Salir de sala",55,86,75,19,menu_selector(Panel::onLeave));
+        resumeBtn = button("Volver a sala",55,138,75,18,menu_selector(Panel::onResumeRoom));
         backBtn = button("",317,69,18,15,menu_selector(Panel::onPage),"prev",true,0);
         moreBtn = button("",339,69,18,15,menu_selector(Panel::onPage),"next",true,1);
         for (int i=0; i<3; ++i) {
@@ -1616,12 +1933,18 @@ public:
             button("",157.f+186.f*i/19.f,18,9.8f,12,menu_selector(Panel::onSeek),{},true,i);
         button("",409,26,20,17,menu_selector(Panel::onVolume),"minus",true,-10);
         button("",455,26,20,17,menu_selector(Panel::onVolume),"plus",true,10);
-        mode = roomSelected ? Mode::Rooms : personalSelected ? Mode::Personal : Mode::Local;
+        mode = roomSelected ? Mode::Rooms : personalSelected ? Mode::Personal :
+            RoomSession::getInstance().hasBookmark() ? Mode::Rooms : Mode::Local;
         if (stringAt(discordProfile,"name").empty()) loadProfile();
         refreshLocal(false);
+        if (mode == Mode::Rooms && !roomSelected) fetchRooms();
         redraw(0);
         schedule(schedule_selector(Panel::redraw), .30f);
         return true;
+    }
+    void keyBackClicked() override {
+        if (quickSettings && quickSettings->isVisible()) { closeSettings(); return; }
+        Popup::keyBackClicked();
     }
     void onClose(CCObject* sender) override {
         closed = true;
@@ -1634,30 +1957,271 @@ public:
         Popup::onExit();
     }
 };
+
+class MusicDock final : public CCNode {
+    bool m_pause = false, m_expand = true;
+    float m_scanIn = 0.f, m_refreshIn = 0.f;
+    mr::dock::Hover m_animation;
+    std::optional<mr::dock::Slot> m_slot;
+    std::vector<mr::dock::Box> m_occupied;
+    CCSize m_window {};
+    CCMenu *m_launcherMenu = nullptr, *m_mediaMenu = nullptr;
+    CCMenuItemSpriteExtra* m_launcher = nullptr;
+    std::array<CCMenuItemSpriteExtra*,4> m_controls {};
+    CCClippingNode* m_tray = nullptr;
+    CCDrawNode *m_mask = nullptr, *m_seek = nullptr;
+    CCLabelBMFont *m_title = nullptr, *m_detail = nullptr;
+    CCSprite *m_cover = nullptr, *m_playIcon = nullptr, *m_pauseIcon = nullptr, *m_volumeIcon = nullptr;
+    std::string m_artwork;
+
+    static mr::dock::Box bounds(CCNode* node) {
+        const auto size = node->getContentSize();
+        std::array points {node->convertToWorldSpace({0,0}),node->convertToWorldSpace({size.width,0}),
+            node->convertToWorldSpace({0,size.height}),node->convertToWorldSpace({size.width,size.height})};
+        float left = points[0].x, bottom = points[0].y, right = left, top = bottom;
+        for (auto p : points) { left = std::min(p.x,left); bottom = std::min(p.y,bottom); right = std::max(p.x,right); top = std::max(p.y,top); }
+        return {left,bottom,right-left,top-bottom};
+    }
+    void occupied(CCNode* node, int depth) {
+        if (!node || node == this || !node->isVisible() || depth < 0) return;
+        auto const& id = node->getID();
+        if (typeinfo_cast<CCMenuItem*>(node) || typeinfo_cast<Slider*>(node) || typeinfo_cast<CCLabelBMFont*>(node) ||
+            typeinfo_cast<CCLabelTTF*>(node) || typeinfo_cast<TextInput*>(node) ||
+            id == "main-title" || id == "logo" || id == "progress-bar" || id == "normal-progress-bar" || id == "practice-progress-bar") {
+            auto box = bounds(node);
+            if (box.w > 1.f && box.h > 1.f) m_occupied.push_back(box);
+            return;
+        }
+        if (auto children = node->getChildren()) {
+            for (auto child : CCArrayExt<CCNode*>(children)) occupied(child,depth-1);
+        }
+    }
+    void closeTray() {
+        m_animation = {};
+        m_refreshIn = 0.f;
+        m_tray->setVisible(false);
+        m_mediaMenu->setVisible(false);
+    }
+    void place(CCSize size, bool expand, bool resized) {
+        m_occupied.clear();
+        occupied(getParent(),7);
+        using namespace mr::dock;
+        if (!resized && expand == m_expand && m_slot && (!expand || m_slot->tray) &&
+            fits(m_slot->button,size.width,size.height,m_occupied) &&
+            (!m_slot->tray || fits(m_slot->tray->box,size.width,size.height,m_occupied))) return;
+        auto next = mr::dock::place(size.width,size.height,m_occupied,m_pause,expand);
+        const auto sameBox = [](Box a, Box b) { return a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h; };
+        const bool moved = !m_slot || !next || !sameBox(m_slot->button,next->button) ||
+            m_slot->tray.has_value() != next->tray.has_value() ||
+            (m_slot->tray && next->tray && !sameBox(m_slot->tray->box,next->tray->box));
+        if (moved) closeTray();
+        m_expand = expand;
+        m_slot = next;
+        m_launcher->setVisible(m_slot.has_value());
+        m_launcher->setEnabled(m_slot.has_value());
+        if (!m_slot) return;
+        auto const& button = m_slot->button;
+        m_launcher->setPosition(m_launcherMenu->convertToNodeSpace({button.x+button.w/2.f,button.y+button.h/2.f}));
+        m_launcher->setScale(m_slot->scale);
+        if (auto const& tray = m_slot->tray) {
+            m_tray->setPosition(convertToNodeSpace({tray->box.x,tray->box.y}));
+            m_tray->setScale(tray->scale);
+        }
+    }
+    void refresh() {
+        using namespace mr::skin;
+        auto& shared = RoomSession::getInstance();
+        auto& personal = PersonalSession::getInstance();
+        auto& local = LocalMusic::get();
+        auto track = roomSelected ? shared.track() : personalSelected ? personal.track() : matjson::Value();
+        const bool playing = roomSelected ? shared.playing() && shared.hasAudio() : personalSelected ? personal.playing() : local.playing();
+        auto name = onlineAudio() ? stringAt(track,"title") : local.name();
+        auto artist = onlineAudio() ? stringAt(track,"author") : local.artist();
+        auto detail = roomSelected ? shared.status() : personalSelected ? personal.status() : std::string();
+        const bool normal = detail == "Audio sincronizado con la sala." || detail == "Reproduccion personal.";
+        if (m_pause && sceneVolume() == 0.f) detail = "Audio silenciado en pausa";
+        else if (detail.empty() || normal) detail = artist.empty() ? (roomSelected ? "Sala EdgaBot" : personalSelected ? "Modo personal" : "Biblioteca local") : std::move(artist);
+        put(m_title,name.empty() ? "Music Rooms" : std::move(name),88.f,.59f,30);
+        put(m_detail,std::move(detail),88.f,.43f,30);
+        if (m_playIcon) m_playIcon->setVisible(!playing);
+        if (m_pauseIcon) m_pauseIcon->setVisible(playing);
+        if (m_volumeIcon) m_volumeIcon->setColor(rgb(masterVolume ? accent : dim));
+        auto artwork = token.empty() ? std::string() : stringAt(track,"artwork");
+        if (m_cover && m_artwork != artwork) { m_cover->removeFromParent(); m_cover = nullptr; }
+        m_artwork = std::move(artwork);
+        if (!m_cover && !m_artwork.empty()) {
+            if (auto texture = playerArtwork(m_artwork)) {
+                m_cover = textureSprite(texture,22.f,22.f,30.f,30.f);
+                if (m_cover) m_tray->addChild(m_cover,1);
+            }
+        }
+        const auto duration = roomSelected ? shared.duration() : personalSelected ? personal.duration() : local.duration();
+        const auto position = roomSelected ? shared.position() : personalSelected ? personal.position() : local.position();
+        m_seek->clear();
+        rounded(m_seek,47,7,88,2,1,0x504366);
+        if (duration) rounded(m_seek,47,7,88*std::clamp(static_cast<float>(position)/duration,0.f,1.f),2,1,accent);
+    }
+    void open(CCObject*) { Panel::toggle(m_pause ? typeinfo_cast<PauseLayer*>(getParent()) : nullptr); }
+    void play(CCObject*) {
+        if (roomSelected) {
+            auto& room = RoomSession::getInstance();
+            if (room.audioError()) room.retry();
+            else room.control(room.playing() ? "pause" : "resume");
+        } else if (personalSelected) PersonalSession::getInstance().toggle();
+        else LocalMusic::get().togglePause();
+        refresh();
+    }
+    void previous(CCObject*) {
+        if (roomSelected) RoomSession::getInstance().control("previous");
+        else if (personalSelected) PersonalSession::getInstance().previous();
+        else LocalMusic::get().seek(0);
+        refresh();
+    }
+    void next(CCObject*) {
+        if (roomSelected) RoomSession::getInstance().control("skip");
+        else if (personalSelected) PersonalSession::getInstance().next();
+        else LocalMusic::get().next();
+        refresh();
+    }
+    void mute(CCObject*) {
+        setMasterVolume(masterVolume ? 0 : lastAudibleVolume);
+        refresh();
+    }
+    CCMenuItemSpriteExtra* addMediaButton(float x, float width, std::string_view glyph, SEL_MenuHandler action) {
+        auto item = CCMenuItemSpriteExtra::create(mr::skin::button("",width,26.f,false,glyph),this,action);
+        item->setPosition({x,22.f});
+        m_mediaMenu->addChild(item);
+        return item;
+    }
+    bool build(bool pause) {
+        if (!CCNode::init()) return false;
+        using namespace mr::skin;
+        m_pause = pause;
+        setID("music-dock"_spr);
+        m_launcherMenu = CCMenu::create();
+        m_launcherMenu->setPosition({0,0});
+        m_launcher = CCMenuItemSpriteExtra::create(launcher(mr::dock::buttonSize),this,menu_selector(MusicDock::open));
+        m_launcher->setID(pause ? "open-pause"_spr : "open"_spr);
+        m_launcher->setVisible(false);
+        m_launcherMenu->addChild(m_launcher);
+        addChild(m_launcherMenu,3);
+
+        m_mask = CCDrawNode::create();
+        m_tray = CCClippingNode::create(m_mask);
+        m_tray->setAnchorPoint({0,0});
+        m_tray->setID("hover-player"_spr);
+        addChild(m_tray,1);
+        auto frame = CCDrawNode::create();
+        rounded(frame,0,0,mr::dock::trayWidth,mr::dock::trayHeight,8,surface,0x604a7d);
+        rounded(frame,7,7,30,30,6,0x432b61);
+        m_tray->addChild(frame);
+        brand(m_tray,22,22,25);
+        m_title = label(m_tray,"Music Rooms",47,29,.59f,text,true,88);
+        m_detail = label(m_tray," ",47,16,.43f,dim,true,88);
+        m_seek = CCDrawNode::create();
+        m_tray->addChild(m_seek);
+        m_mediaMenu = CCMenu::create();
+        m_mediaMenu->setPosition({0,0});
+        m_tray->addChild(m_mediaMenu,2);
+        m_controls[0] = addMediaButton(150,20,"back",menu_selector(MusicDock::previous));
+        m_controls[1] = addMediaButton(176,25,{},menu_selector(MusicDock::play));
+        m_controls[2] = addMediaButton(202,20,"skip",menu_selector(MusicDock::next));
+        m_controls[3] = addMediaButton(226,18,{},menu_selector(MusicDock::mute));
+        m_playIcon = glyph(m_tray,"play",176,22,13,accent);
+        m_pauseIcon = glyph(m_tray,"pause",176,22,13,accent);
+        m_volumeIcon = glyph(m_tray,"volume",226,22,11,accent);
+        if (m_playIcon) m_playIcon->setZOrder(3);
+        if (m_pauseIcon) m_pauseIcon->setZOrder(3);
+        if (m_volumeIcon) m_volumeIcon->setZOrder(3);
+        closeTray();
+        scheduleUpdate();
+        return true;
+    }
+public:
+    static void install(CCNode* layer, bool pause) {
+        if (layer->getChildByID("music-dock"_spr)) return;
+        auto node = new MusicDock();
+        if (!node->build(pause)) { delete node; return; }
+        layer->addChild(node,100);
+        node->release();
+    }
+    void update(float dt) override {
+        const bool shown = !Panel::isOpen() && (m_pause ? sceneAudio == SceneAudio::Paused : sceneAudio == SceneAudio::Menu);
+        setVisible(shown);
+        if (!shown) { if (m_animation.progress || m_animation.dwell) closeTray(); return; }
+        using namespace mr::dock;
+        const auto size = CCDirector::sharedDirector()->getWinSize();
+        const bool expand = Mod::get()->getSettingValue<bool>(m_pause ? "mini-pause" : "mini-menu");
+        const bool resized = size.width != m_window.width || size.height != m_window.height;
+        m_scanIn -= dt;
+        if (resized || expand != m_expand || m_scanIn <= 0.f) {
+            place(size,expand,resized);
+            m_window = size;
+            m_scanIn = .45f;
+        }
+        if (!m_slot || !m_slot->tray) return;
+        auto const mouse = geode::cocos::getMousePos();
+        const auto& tray = *m_slot->tray;
+        const bool overButton = m_slot->button.contains(mouse.x,mouse.y,2.f);
+        const bool overTray = tray.box.contains(mouse.x,mouse.y,3.f);
+        const auto last = m_animation.progress;
+        m_animation.update(dt,overButton,overTray);
+        const auto progress = m_animation.progress;
+        m_tray->setVisible(progress > 0.f);
+        m_mediaMenu->setVisible(progress > 0.f);
+        for (auto item : m_controls) item->setEnabled(m_animation.controlsReady());
+        if (!progress) { m_refreshIn = 0.f; return; }
+        if (last != progress) {
+            const auto f = progress*progress*(3.f-2.f*progress);
+            const auto x0 = tray.direction == Direction::Left ? trayWidth*(1.f-f) : 0.f;
+            const auto x1 = tray.direction == Direction::Right ? trayWidth*f : trayWidth;
+            const auto y0 = tray.direction == Direction::Below ? trayHeight*(1.f-f) : 0.f;
+            const auto y1 = tray.direction == Direction::Above ? trayHeight*f : trayHeight;
+            CCPoint rect[] {{x0,y0},{x1,y0},{x1,y1},{x0,y1}};
+            const ccColor4F white {1,1,1,1};
+            m_mask->clear();
+            m_mask->drawPolygon(rect,4,white,0.f,white);
+        }
+        m_refreshIn -= dt;
+        if (m_refreshIn <= 0.f) { refresh(); m_refreshIn = .30f; }
+    }
+};
 } // namespace
 
 $on_mod(Loaded) {
     token = mr::device::restore();
+    masterVolume = static_cast<int>(std::clamp<int64_t>(Mod::get()->getSavedValue<int64_t>(mr::save::masterVolume,100),0,100));
+    if (masterVolume) lastAudibleVolume = masterVolume;
+    auto& room = RoomSession::getInstance();
+    room.restoreBookmark();
+    PersonalSession::getInstance().restore(room.hasBookmark());
     SceneObserver::install();
+    listenForSettingChanges<bool>("play-in-pause", [](bool) { refreshPlaybackOutput(); });
+    listenForSettingChanges<bool>("play-in-editor", [](bool) { refreshPlaybackOutput(); });
+    listenForSettingChanges<int64_t>("menu-volume", [](int64_t) { refreshPlaybackOutput(); });
+    listenForSettingChanges<int64_t>("pause-volume", [](int64_t) { refreshPlaybackOutput(); });
+    listenForSettingChanges<bool>("duck-editor-preview", [](bool) { refreshPlaybackOutput(); });
     listenForKeybindSettingPresses("toggle-player", [](Keybind const&, bool down, bool repeat, double) {
         if (!down || repeat) return false;
         return Panel::toggle();
     });
 }
 
+$on_game(Loaded) {
+    PersonalSession::getInstance().resumeOnMenu();
+}
+
+$on_game(Exiting) {
+    PersonalSession::getInstance().checkpoint();
+    if (Mod::get()->saveData().isErr()) log::warn("Could not save Music Rooms playback state.");
+}
+
 class $modify(MusicRoomsMenu, MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
-        if (auto menu = getChildByID("bottom-menu")) {
-            auto button = CCMenuItemSpriteExtra::create(
-                mr::skin::launcher(32), this, menu_selector(MusicRoomsMenu::open));
-            button->setID("open"_spr);
-            menu->addChild(button);
-            menu->updateLayout();
-        }
+        MusicDock::install(this,false);
         return true;
     }
-    void open(CCObject*) { Panel::toggle(); }
 };
 
 class $modify(MusicRoomsMenuAudio, GameManager) {
@@ -1708,23 +2272,8 @@ class $modify(MusicRoomsInPause, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
         applyScene(SceneAudio::Paused);
-        auto button = CCMenuItemSpriteExtra::create(mr::skin::launcher(32),
-            this,menu_selector(MusicRoomsInPause::open));
-        button->setID("open-pause"_spr);
-        if (auto side = getChildByID("left-button-menu")) {
-            side->addChild(button);
-            side->updateLayout();
-            return;
-        }
-        auto menu = CCMenu::create();
-        menu->setID("pause-launcher-menu"_spr);
-        menu->setPosition({0,0});
-        auto win = CCDirector::sharedDirector()->getWinSize();
-        button->setPosition({win.width - 22,win.height - 22});
-        menu->addChild(button);
-        addChild(menu,100);
+        MusicDock::install(this,true);
     }
-    void open(CCObject*) { Panel::toggle(this); }
     void onResume(CCObject* sender) {
         Panel::closeForGameplay();
         applyScene(SceneAudio::Playing);

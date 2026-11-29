@@ -41,6 +41,36 @@ inline CCLabelBMFont* label(CCNode* root, std::string const& value, float x, flo
     root->addChild(word);
     return word;
 }
+inline void put(CCLabelBMFont* label, std::string value, float width, float scale, size_t maxChars = 52) {
+    size_t chars = 0;
+    for (size_t i=0; i<value.size(); ++i) {
+        const auto c = static_cast<unsigned char>(value[i]);
+        if ((c & 0xc0) != 0x80 && chars++ == maxChars) { value.replace(i,std::string::npos,"..."); break; }
+        if (c < 0x20) value[i] = ' ';
+    }
+    if (value.empty()) value = " ";
+    if (value == label->getString()) return;
+    label->setString(value.c_str());
+    label->setScale(std::min(scale,width/std::max(1.f,label->getContentWidth())));
+}
+inline CCSprite* textureSprite(CCTexture2D* texture, float x, float y, float w, float h) {
+    const auto dimensions = texture->getContentSize();
+    const auto cropWidth = std::min(dimensions.width,dimensions.height*w/h);
+    const auto cropHeight = std::min(dimensions.height,dimensions.width*h/w);
+    if (cropWidth <= 0 || cropHeight <= 0) return nullptr;
+    auto sprite = CCSprite::createWithTexture(texture,{(dimensions.width-cropWidth)/2,(dimensions.height-cropHeight)/2,cropWidth,cropHeight});
+    if (sprite) { sprite->setScale(w/cropWidth); sprite->setPosition({x,y}); }
+    return sprite;
+}
+inline CCTexture2D* decodeImage(ByteVector& bytes) {
+    if (bytes.empty() || bytes.size() > 2u*1024*1024) return nullptr;
+    CCImage image;
+    if (!image.initWithImageData(bytes.data(),static_cast<int>(bytes.size())) ||
+        image.getWidth() < 1 || image.getHeight() < 1 || image.getWidth() > 2048 || image.getHeight() > 2048) return nullptr;
+    auto texture = new CCTexture2D();
+    if (!texture->initWithImage(&image)) { texture->release(); return nullptr; }
+    return texture;
+}
 inline CCSprite* brand(CCNode* parent, float x, float y, float size) {
     auto sprite = CCSprite::create("mr-brand.png"_spr);
     if (sprite) {

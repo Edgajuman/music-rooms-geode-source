@@ -1,0 +1,121 @@
+#pragma once
+
+#include "Skin.hpp"
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <utility>
+
+namespace mr::ui {
+using namespace geode::prelude;
+
+class QuickSettings final : public CCNode {
+    inline static constexpr std::array<char const*,6> keys {
+        "play-in-pause", "play-in-editor", "duck-editor-preview", "smooth-scenes", "mini-menu", "mini-pause"
+    };
+    inline static constexpr std::array<float,6> rows {181,126,100,74,46,21};
+    std::array<CCLabelBMFont*,6> labels {};
+    std::array<CCMenuItemSpriteExtra*,6> switches {};
+    std::array<CCMenuItemSpriteExtra*,21> ticks {};
+    CCMenu* m_menu = nullptr;
+    CCLabelBMFont* m_percent = nullptr;
+    CCDrawNode* m_values = nullptr;
+    std::function<void()> m_close;
+
+    CCMenuItemSpriteExtra* add(std::string title, float x, float y, float w, float h, SEL_MenuHandler action,
+        int tag = 0, std::string_view icon = {}, bool quiet = false) {
+        auto item = CCMenuItemSpriteExtra::create(skin::button(title,w,h,false,icon,quiet),this,action);
+        item->setPosition({x,y});
+        item->setTag(tag);
+        m_menu->addChild(item);
+        return item;
+    }
+    void toggle(CCObject* sender) {
+        const auto i = static_cast<size_t>(static_cast<CCNode*>(sender)->getTag());
+        auto mod = Mod::get();
+        if (i >= keys.size() || (i == 2 && !mod->getSettingValue<bool>(keys[1]))) return;
+        mod->setSettingValue<bool>(keys[i],!mod->getSettingValue<bool>(keys[i]));
+        refresh();
+    }
+    void volume(CCObject* sender) {
+        auto mod = Mod::get();
+        if (!mod->getSettingValue<bool>(keys[0])) return;
+        mod->setSettingValue<int64_t>("pause-volume",static_cast<CCNode*>(sender)->getTag()*5);
+        refresh();
+    }
+    void dismiss(CCObject*) { if (m_close) m_close(); }
+
+    bool build(float width, float height, std::function<void()> close) {
+        if (!CCNode::init()) return false;
+        using namespace skin;
+        m_close = std::move(close);
+        auto veil = CCDrawNode::create();
+        rounded(veil,0,0,width,height,13,surface,0,.84f);
+        addChild(veil);
+
+        auto cardLayer = CCNode::create();
+        cardLayer->setPosition({(width-330.f)*.5f,(height-244.f)*.5f});
+        addChild(cardLayer,1);
+        auto ink = CCDrawNode::create();
+        rounded(ink,0,0,330,244,13,side,border);
+        rounded(ink,10,146,310,48,8,card);
+        rounded(ink,10,87,310,52,8,card);
+        rounded(ink,10,9,310,78,8,card);
+        cardLayer->addChild(ink);
+        label(cardLayer,"Ajustes rapidos",19,220,.86f,text,true);
+        label(cardLayer,"Los cambios se aplican al instante",20,202,.46f,dim,true);
+        for (size_t i=0; i<rows.size(); ++i) {
+            constexpr std::array names {"Musica durante la pausa","Musica en el editor","Bajar al oir la vista previa",
+                "Fundidos de audio","Mini reproductor en el menu","Mini reproductor en pausa"};
+            label(cardLayer,names[i],i == 2 ? 30.f : 20.f,rows[i],.53f,i == 2 ? dim : text,true);
+        }
+        label(cardLayer,"Volumen en pausa",30,157,.49f,dim,true);
+        m_percent = label(cardLayer," ",282,157,.53f,text);
+        m_values = CCDrawNode::create();
+        cardLayer->addChild(m_values,1);
+
+        m_menu = CCMenu::create();
+        m_menu->setPosition({0,0});
+        cardLayer->addChild(m_menu,2);
+        add("",307,220,22,20,menu_selector(QuickSettings::dismiss),0,"close");
+        for (size_t i=0; i<rows.size(); ++i)
+            switches[i] = add("",279,rows[i],63,19,menu_selector(QuickSettings::toggle),static_cast<int>(i),{},true);
+        for (int i=0; i<=20; ++i)
+            ticks[i] = add("",146+i*5.65f,157,5.65f,18,menu_selector(QuickSettings::volume),i,{},true);
+        for (size_t i=0; i<rows.size(); ++i)
+            labels[i] = label(cardLayer," ",291,rows[i],.45f,text);
+        refresh();
+        return true;
+    }
+public:
+    static QuickSettings* create(float width, float height, std::function<void()> close) {
+        auto pane = new QuickSettings();
+        if (!pane->build(width,height,std::move(close))) { delete pane; return nullptr; }
+        pane->autorelease();
+        return pane;
+    }
+    void refresh() {
+        using namespace skin;
+        auto mod = Mod::get();
+        m_values->clear();
+        for (size_t i=0; i<keys.size(); ++i) {
+            const bool enabled = i != 2 || mod->getSettingValue<bool>(keys[1]);
+            const bool on = enabled && mod->getSettingValue<bool>(keys[i]);
+            rounded(m_values,249,rows[i]-8,60,16,8,on ? 0x49356b : secondary);
+            rounded(m_values,on ? 263.f : 255.f,rows[i]-4,8,8,4,on ? accent : dim);
+            put(labels[i],on ? "ACTIVO" : "NO",31,.43f);
+            labels[i]->setColor(rgb(on ? mint : dim));
+            switches[i]->setEnabled(enabled);
+        }
+        const bool active = mod->getSettingValue<bool>(keys[0]);
+        const auto gain = static_cast<float>(std::clamp<int64_t>(mod->getSettingValue<int64_t>("pause-volume"),0,100));
+        rounded(m_values,146,155.5f,113,3,1.5f,0x504366);
+        if (active) {
+            rounded(m_values,146,155.5f,113*gain/100.f,3,1.5f,accent);
+            rounded(m_values,143.5f+113*gain/100.f,154.5f,5,5,2.5f,accent);
+        }
+        put(m_percent,active ? fmt::format("{}%",static_cast<int>(gain)) : "--",28,.53f);
+        for (auto item : ticks) item->setEnabled(active);
+    }
+};
+} // namespace mr::ui
