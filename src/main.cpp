@@ -92,6 +92,7 @@ float percent(std::string_view key) {
 }
 
 float sceneVolume(SceneAudio phase = sceneAudio) {
+    if (windowsSelected) return 0.f;
     auto mod = Mod::get();
     float gain = 0.f;
     switch (phase) {
@@ -1658,6 +1659,11 @@ public:
         return *item;
     }
     std::string notice() const { return m_phase!=Phase::Idle || Clock::now()<m_noticeTo ? m_message : std::string(); }
+    void cancelForWindows() {
+        if (m_phase==Phase::Idle) return;
+        ++m_generation;
+        end("Importacion cerrada al cambiar al modo Windows.");
+    }
     void open(bool playlist,std::string list,std::string room,std::string pasted) {
         ++m_generation; m_pending=false; m_code.clear();
         if (token.empty()) { end("Vincula Discord primero."); return; }
@@ -1731,6 +1737,7 @@ void useWindowsMedia(bool active) {
     if (active==windowsSelected) return;
     windowsSelected=active;
     if (active) {
+        LinkImport::get().cancelForWindows();
         PersonalSession::getInstance().stop();
         RoomSession::getInstance().leave(false);
         LocalMusic::get().suspendForExternal();

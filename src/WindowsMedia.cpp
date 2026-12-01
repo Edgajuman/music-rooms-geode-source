@@ -86,6 +86,7 @@ struct Target {
     Media media {nullptr};
     std::vector<Wasapi> audio;
     std::int64_t start=0;
+    bool toggle=false;
 };
 struct Lease {
     Volume volume;
@@ -194,8 +195,9 @@ class Engine {
                 auto controls=view.Controls();
                 data.playing=view.PlaybackStatus()==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                 if (controls) {
-                    data.play=controls.IsPlayEnabled() || controls.IsPlayPauseToggleEnabled();
-                    data.pause=controls.IsPauseEnabled() || controls.IsPlayPauseToggleEnabled();
+                    item.toggle=controls.IsPlayPauseToggleEnabled();
+                    data.play=controls.IsPlayEnabled() || item.toggle;
+                    data.pause=controls.IsPauseEnabled() || item.toggle;
                     data.previous=controls.IsPreviousEnabled(); data.next=controls.IsNextEnabled();
                 }
                 auto time=player.GetTimelineProperties();
@@ -356,12 +358,18 @@ public:
             if (action.command==Command::Volume) delta+=action.value;
             if (action.command==Command::Mute) mute=!mute;
             if (action.command==Command::Refresh) metadataAfter={};
+        }
+        volumeState(*current,opts.gain,std::clamp(delta,-100,100),mute);
+        for (auto const& action:input) {
+            if (!action.id.empty() && action.id!=selected) continue;
             if (!current->media) continue;
             auto const& s=current->show;
             try {
                 std::optional<bool> completed;
-                if (action.command==Command::Toggle && (s.playing?s.pause:s.play))
-                    completed=s.playing?wait(current->media.TryPauseAsync()):wait(current->media.TryPlayAsync());
+                if (action.command==Command::Toggle && (s.playing?s.pause:s.play)) {
+                    if (current->toggle) completed=wait(current->media.TryTogglePlayPauseAsync());
+                    else completed=s.playing?wait(current->media.TryPauseAsync()):wait(current->media.TryPlayAsync());
+                }
                 if (action.command==Command::Previous && s.previous) completed=wait(current->media.TrySkipPreviousAsync());
                 if (action.command==Command::Next && s.next) completed=wait(current->media.TrySkipNextAsync());
                 if (action.command==Command::Seek && s.seek)
@@ -370,7 +378,6 @@ public:
                 if (completed && *completed) metadataAfter={};
             } catch (...) {}
         }
-        volumeState(*current,opts.gain,std::clamp(delta,-100,100),mute);
         metadata(*current,opts.visible,changed);
         next.current=current->show;
         next.art=art;
