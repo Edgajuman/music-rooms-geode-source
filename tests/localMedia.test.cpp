@@ -1,4 +1,5 @@
 #include "../src/LocalMedia.hpp"
+#include "../src/AudioCache.hpp"
 #include "../src/LocalImport.hpp"
 #include "../src/TrackOrder.hpp"
 #include <cassert>
@@ -51,6 +52,13 @@ int main() {
     assert(scanAudio({temp},true,4,[]{return true;}).files.empty());
     assert(std::filesystem::remove(extra)); assert(std::filesystem::remove(sub));
     assert(std::filesystem::remove(file)); assert(std::filesystem::remove(front)); assert(std::filesystem::remove(banner));
+    auto volatileAudio=temp/("mr-cache-"+std::string(64,'a')+".mp3");
+    auto partial=volatileAudio; partial+=".part";
+    auto device=temp/"discord-device.dat",savedPlayer=temp/"saved.json",localSong=temp/"my-song.mp3";
+    for (auto path:{volatileAudio,partial,device,savedPlayer,localSong}) write(path,{0});
+    mr::cache::sweep(temp,false);
+    assert(!std::filesystem::exists(volatileAudio) && !std::filesystem::exists(partial));
+    for (auto path:{device,savedPlayer,localSong}) assert(std::filesystem::remove(path));
     assert(std::filesystem::remove(temp));
 
     std::vector<int> list{1,2,3,4,5,6};
@@ -68,10 +76,13 @@ int main() {
     auto latest=result.get_future();
     worker.queue(Worker::Audio,[&] { started.set_value(std::this_thread::get_id()); done.wait(); });
     assert(ready.wait_for(std::chrono::seconds(2))==std::future_status::ready);
-    assert(ready.get()!=std::this_thread::get_id());
+    auto workerId=ready.get();
+    assert(workerId!=std::this_thread::get_id());
     worker.queue(Worker::Artwork,[&] { result.set_value(1); });
-    worker.queue(Worker::Artwork,[&] { result.set_value(2); });
+    worker.queue(Worker::Artwork,[&] { assert(std::this_thread::get_id()==workerId); result.set_value(2); });
     release.set_value();
     assert(latest.wait_for(std::chrono::seconds(2))==std::future_status::ready && latest.get()==2);
-    worker.stop();
+    bool restored=false;
+    worker.stop([&] { assert(std::this_thread::get_id()==workerId); restored=true; });
+    assert(restored);
 }

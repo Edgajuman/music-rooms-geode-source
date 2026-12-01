@@ -1,6 +1,7 @@
 #pragma once
 
 #include "LocalMedia.hpp"
+#include "AudioCache.hpp"
 #include "AudioRelay.hpp"
 #include <cstdio>
 #include <memory>
@@ -35,27 +36,9 @@ private:
     std::once_flag m_sweep;
     std::filesystem::path m_dir;
 
-    static void sweepFiles(std::filesystem::path const& folder,bool stale) {
-        std::error_code ec;
-        std::filesystem::directory_iterator it(folder,ec),end;
-        for (;!ec && it!=end;it.increment(ec)) {
-            auto name=local::utf8(it->path().filename());
-            if (!name.starts_with("mr-cache-") || (name.size()!=77 && name.size()!=82)) continue;
-            auto id=std::string_view(name).substr(9,64);
-            if (!secret(id) || !(name.ends_with(".mp3") || name.ends_with(".mp3.part"))) continue;
-            auto type=it->symlink_status(ec);
-            if (ec || type.type()!=std::filesystem::file_type::regular) { ec.clear(); continue; }
-            if (stale) {
-                auto time=it->last_write_time(ec);
-                if (ec || std::filesystem::file_time_type::clock::now()-time<=std::chrono::hours(24)) { ec.clear(); continue; }
-            }
-            std::filesystem::remove(it->path(),ec);
-            ec.clear();
-        }
-    }
     void sweep(std::filesystem::path const& root) {
         std::call_once(m_sweep,[&] {
-            sweepFiles(root,true);
+            cache::sweep(root,true);
             std::error_code ec;
             std::filesystem::directory_iterator it(root,ec),end;
             for (;!ec && it!=end;it.increment(ec)) {
@@ -63,15 +46,12 @@ private:
                 if (!name.starts_with("mr-run-") || it->symlink_status(ec).type()!=std::filesystem::file_type::directory) { ec.clear(); continue; }
                 auto time=it->last_write_time(ec);
                 if (!ec && std::filesystem::file_time_type::clock::now()-time>std::chrono::hours(24)) {
-                    sweepFiles(it->path(),true);
+                    cache::sweep(it->path(),true);
                     std::filesystem::remove(it->path(),ec);
                 }
                 ec.clear();
             }
         });
-    }
-    static bool secret(std::string_view value) {
-        return value.size()==64 && std::ranges::all_of(value,[](char c) { return (c>='0' && c<='9') || (c>='a' && c<='f'); });
     }
     bool download(File& file) {
         auto folder=file.path.parent_path();
@@ -134,7 +114,7 @@ public:
         return entry==m_cache.end()?Ptr{}:*entry;
     }
     Ptr begin(std::string key,std::string ticket,size_t count,bool ahead,std::filesystem::path const& root) {
-        if (m_stop || !secret(ticket) || count<512 || count>40u*1024*1024) return {};
+        if (m_stop || !cache::ticket(ticket) || count<512 || count>40u*1024*1024) return {};
         if (auto current=find(key)) return current;
         for (auto it=m_cache.begin();it!=m_cache.end() && m_cache.size()>=4;) {
             if (it->use_count()==1 && (*it)->status.load()!=Status::Waiting) it=m_cache.erase(it);
@@ -171,7 +151,7 @@ public:
     void cleanup() {
         m_cache.clear();
         if (m_dir.empty()) return;
-        sweepFiles(m_dir,false);
+        cache::sweep(m_dir,false);
         std::error_code ec;
         std::filesystem::remove(m_dir,ec);
         m_dir.clear();

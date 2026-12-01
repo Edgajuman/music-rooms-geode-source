@@ -308,6 +308,7 @@ class Player {
     }
 public:
     enum class Opening { Pending, Ready, Error };
+    bool hasAudio() const { return m_sound!=nullptr; }
     Player() { MusicBus::get().add(this); }
     Player(Player const&) = delete;
     Player& operator=(Player const&) = delete;
@@ -414,6 +415,7 @@ public:
 };
 
 void MusicBus::update(float dt) {
+    if (m_retired.empty() && std::ranges::none_of(m_players,[](auto player){return player->hasAudio();})) return;
     for (auto player : m_players) player->rampStep(dt);
     if (m_system) m_system->update();
     std::erase_if(m_retired, [](auto sound) {
@@ -2933,6 +2935,29 @@ class MusicDock final : public CCNode {
     }
     void refresh() {
         using namespace mr::skin;
+        if (windowsSelected) {
+            auto state=mr::system_media::snapshot();
+            auto const& current=state->current;
+            put(m_title,current.title.empty()?"Audio de Windows":current.title,88.f,.59f,30);
+            put(m_detail,current.app.empty()?state->status:current.app,88.f,.43f,30);
+            if (m_playIcon) m_playIcon->setVisible(!current.playing);
+            if (m_pauseIcon) m_pauseIcon->setVisible(current.playing);
+            if (m_volumeIcon) m_volumeIcon->setColor(rgb(current.volume>0 && !current.muted?accent:dim));
+            auto key=fmt::format("windows:{}",static_cast<void const*>(state->art.get()));
+            if (m_artwork!=key) {
+                m_artwork=std::move(key);
+                if (m_cover) { m_cover->removeFromParent(); m_cover=nullptr; }
+                if (state->art) if (auto image=decodeImage(*state->art)) {
+                    m_cover=textureSprite(image,22,22,30,30);
+                    if (m_cover) m_tray->addChild(m_cover,1);
+                    image->release();
+                }
+            }
+            m_seek->clear();
+            rounded(m_seek,47,7,88,2,1,0x504366);
+            if (current.duration) rounded(m_seek,47,7,88*std::clamp(static_cast<float>(current.position)/current.duration,0.f,1.f),2,1,accent);
+            return;
+        }
         auto& shared = RoomSession::getInstance();
         auto& personal = PersonalSession::getInstance();
         auto& local = LocalMusic::get();
@@ -2967,7 +2992,8 @@ class MusicDock final : public CCNode {
     }
     void open(CCObject*) { Panel::toggle(m_pause ? typeinfo_cast<PauseLayer*>(getParent()) : nullptr); }
     void play(CCObject*) {
-        if (roomSelected) {
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Toggle,0,mr::system_media::snapshot()->current.id);
+        else if (roomSelected) {
             auto& room = RoomSession::getInstance();
             if (room.audioError()) room.retry();
             else room.control(room.playing() ? "pause" : "resume");
@@ -2976,19 +3002,22 @@ class MusicDock final : public CCNode {
         refresh();
     }
     void previous(CCObject*) {
-        if (roomSelected) RoomSession::getInstance().control("previous");
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Previous,0,mr::system_media::snapshot()->current.id);
+        else if (roomSelected) RoomSession::getInstance().control("previous");
         else if (personalSelected) PersonalSession::getInstance().previous();
         else LocalMusic::get().seek(0);
         refresh();
     }
     void next(CCObject*) {
-        if (roomSelected) RoomSession::getInstance().control("skip");
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Next,0,mr::system_media::snapshot()->current.id);
+        else if (roomSelected) RoomSession::getInstance().control("skip");
         else if (personalSelected) PersonalSession::getInstance().next();
         else LocalMusic::get().next();
         refresh();
     }
     void mute(CCObject*) {
-        setMasterVolume(masterVolume ? 0 : lastAudibleVolume);
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Mute,0,mr::system_media::snapshot()->current.id);
+        else setMasterVolume(masterVolume ? 0 : lastAudibleVolume);
         refresh();
     }
     CCMenuItemSpriteExtra* addMediaButton(float x, float width, std::string_view glyph, SEL_MenuHandler action) {
@@ -3070,7 +3099,14 @@ public:
         const auto progress = m_animation.progress;
         m_tray->setVisible(progress > 0.f);
         m_mediaMenu->setVisible(progress > 0.f);
-        for (auto item : m_controls) item->setEnabled(m_animation.controlsReady());
+        if (windowsSelected && m_animation.controlsReady()) {
+            auto media=mr::system_media::snapshot();
+            auto const& current=media->current;
+            m_controls[0]->setEnabled(current.previous);
+            m_controls[1]->setEnabled(current.playing?current.pause:current.play);
+            m_controls[2]->setEnabled(current.next);
+            m_controls[3]->setEnabled(current.volume>=0);
+        } else for (auto item : m_controls) item->setEnabled(m_animation.controlsReady());
         if (!progress) { m_refreshIn = 0.f; return; }
         if (last != progress) {
             const auto f = progress*progress*(3.f-2.f*progress);

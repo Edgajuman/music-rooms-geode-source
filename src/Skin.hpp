@@ -71,6 +71,11 @@ inline CCTexture2D* decodeImage(ByteVector& bytes) {
     if (!texture->initWithImage(&image)) { texture->release(); return nullptr; }
     return texture;
 }
+inline CCTexture2D* decodeImage(ByteVector const& bytes) {
+    if (bytes.empty() || bytes.size()>2u*1024*1024) return nullptr;
+    auto decoderInput=bytes;
+    return decodeImage(decoderInput);
+}
 inline CCSprite* brand(CCNode* parent, float x, float y, float size) {
     auto sprite = CCSprite::create("mr-brand.png"_spr);
     if (sprite) {

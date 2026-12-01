@@ -19,3 +19,8 @@ test('the Geode 5 port keeps the mod identity, settings, and resources', () => {
     assert.deepEqual(featureManifest, baseline);
     assert.throws(() => forTarget(manifest, '2.208'), RangeError);
 });
+
+test('controlling the PC audio is opt-in', () => {
+    assert.equal(manifest.settings['windows-media'].default, false);
+    assert.equal(manifest.settings['windows-scene-volume']['enable-if'], 'windows-media');
+});
