@@ -15,7 +15,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 
 namespace mr {
 class AudioRelay {
@@ -136,15 +135,18 @@ public:
         if (value.size() != 64 || !std::ranges::all_of(value,[](char c) {
                 return (c>='0' && c<='9') || (c>='a' && c<='f');
             })) return {};
-        if (running.fetch_add(1) >= 4) { running.fetch_sub(1); return {}; }
+        if (running.fetch_add(1) >= 2) { running.fetch_sub(1); return {}; }
         auto relay = std::make_shared<AudioRelay>();
         relay->ticket = std::move(value);
         if (!relay->openSocket()) { running.fetch_sub(1); return {}; }
         try {
-            std::thread([relay] {
-                try { relay->run(); } catch (...) {}
+            auto context=std::make_unique<std::shared_ptr<AudioRelay>>(relay);
+            if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE,void* pointer) {
+                std::unique_ptr<std::shared_ptr<AudioRelay>> work(static_cast<std::shared_ptr<AudioRelay>*>(pointer));
+                try { (*work)->run(); } catch (...) {}
                 running.fetch_sub(1);
-            }).detach();
+            },context.get(),nullptr)) { running.fetch_sub(1); return {}; }
+            context.release();
         } catch (...) { running.fetch_sub(1); return {}; }
         return relay;
     }

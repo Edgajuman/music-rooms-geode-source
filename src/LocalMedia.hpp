@@ -29,34 +29,37 @@ inline std::string utf8(std::filesystem::path const& path) {
 // One worker, with one pending request per kind. Changing tracks never builds
 // up a queue of old reads. Cocos and FMOD calls stay on the main thread.
 class Worker {
-    std::array<std::function<void()>,4> m_jobs;
+    std::array<std::function<void()>,7> m_jobs;
+    std::function<void()> m_finish;
     std::mutex m_lock;
     std::condition_variable m_ready;
     std::atomic<bool> m_stop {false};
     std::thread m_thread;
     void run() {
-        while (!m_stop.load()) {
+        for (;;) {
             std::function<void()> job;
+            bool last=false;
             {
                 auto lock = std::unique_lock(m_lock);
                 m_ready.wait(lock,[&] { return m_stop.load() || std::ranges::any_of(m_jobs,[](auto const& item) { return bool(item); }); });
-                if (m_stop.load()) return;
-                for (auto& item : m_jobs) if (item) { job = std::exchange(item,{}); break; }
+                if (m_stop.load()) { job=std::exchange(m_finish,{}); last=true; }
+                else for (auto& item : m_jobs) if (item) { job = std::exchange(item,{}); break; }
             }
             try { if (job) job(); } catch (...) { /* Each request owns its fallback. */ }
+            if (last) return;
         }
     }
     Worker() : m_thread([this] { run(); }) {}
 public:
-    enum Lane { Audio, Catalog, Artwork, Import };
+    enum Lane { SystemMedia, Download, Audio, Catalog, Artwork, Import, Upcoming };
     static Worker& get() { static auto* worker = new Worker(); return *worker; }
     bool stopping() const { return m_stop.load(); }
     void queue(Lane lane,std::function<void()> job) {
         { auto lock = std::lock_guard(m_lock); if (m_stop.load()) return; m_jobs[lane] = std::move(job); }
         m_ready.notify_one();
     }
-    void stop() {
-        { auto lock = std::lock_guard(m_lock); m_stop.store(true); m_jobs = {}; }
+    void stop(std::function<void()> finish={}) {
+        { auto lock = std::lock_guard(m_lock); m_finish=std::move(finish); m_stop.store(true); m_jobs = {}; }
         m_ready.notify_all();
         if (m_thread.joinable()) m_thread.join();
     }

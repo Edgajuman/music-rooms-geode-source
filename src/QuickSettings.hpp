@@ -10,10 +10,10 @@ namespace mr::ui {
 using namespace geode::prelude;
 
 class QuickSettings final : public CCNode {
-    inline static constexpr std::array<char const*,6> keys {
-        "play-in-pause", "play-in-editor", "duck-editor-preview", "smooth-scenes", "mini-menu", "mini-pause"
+    inline static constexpr std::array<char const*,7> keys {
+        "play-in-pause", "play-in-editor", "duck-editor-preview", "smooth-scenes", "mini-menu", "mini-pause", "windows-media"
     };
-    inline static constexpr std::array<float,6> rows {181,126,100,74,46,21};
+    inline static constexpr std::array<float,7> rows {181,127,106,85,64,43,22};
     struct SwitchFace {
         CCDrawNode* track = nullptr;
         CCDrawNode* knob = nullptr;
@@ -50,8 +50,8 @@ class QuickSettings final : public CCNode {
         }
     };
     inline static constexpr float switchX = 286.f;
-    std::array<SwitchFace,6> faces {};
-    std::array<CCMenuItemSpriteExtra*,6> switches {};
+    std::array<SwitchFace,7> faces {};
+    std::array<CCMenuItemSpriteExtra*,7> switches {};
     std::array<CCMenuItemSpriteExtra*,21> ticks {};
     CCMenu* m_menu = nullptr;
     CCLabelBMFont* m_percent = nullptr;
@@ -102,7 +102,7 @@ class QuickSettings final : public CCNode {
         label(cardLayer,"Los cambios se aplican al instante",20,202,.46f,dim,true);
         for (size_t i=0; i<rows.size(); ++i) {
             constexpr std::array names {"Musica durante la pausa","Musica en el editor","Bajar al oir la vista previa",
-                "Fundidos de audio","Mini reproductor en el menu","Mini reproductor en pausa"};
+                "Fundidos de audio","Mini reproductor en el menu","Mini reproductor en pausa","Modo multimedia de Windows"};
             label(cardLayer,names[i],i == 2 ? 30.f : 20.f,rows[i],.53f,i == 2 ? dim : text,true);
         }
         label(cardLayer,"Volumen en pausa",30,157,.49f,dim,true);

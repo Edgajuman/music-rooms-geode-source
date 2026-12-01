@@ -30,15 +30,24 @@ jobs:
   windows:
     name: Windows x64 · GD 2.2091 / Geode 6
     needs: checks
-    runs-on: ubuntu-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: geode-sdk/build-geode-mod-docker@2d9a2955ddce550536a8f17aab8900ab7e088926 # v1
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        id: modern
         with:
-          target: win
+          target: Win64
           sdk: given
-          upload: true
+          cli: v4.0.2
+          bindings-ref: 852b995a37da424a81027a0db76e8771d7af65f1
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
+          use-lto: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: geode-build-win
+          path: ${{ steps.modern.outputs.build-output }}/akiomae.music-rooms.geode
+          if-no-files-found: error
 
   windows-legacy:
     name: Windows x64 · GD 2.2081 / Geode 5

@@ -3,7 +3,7 @@
   "gd": { "win": "2.2091" },
   "id": "akiomae.music-rooms",
   "name": "Music Rooms",
-  "version": "v1.3.0",
+  "version": "v1.4.0",
   "developer": "Akiomae",
   "description": "Shuffle your downloaded songs, build a personal queue, or join a public listening room without leaving Geometry Dash.",
   "links": {
@@ -27,6 +27,10 @@
       "description": "Usa el volumen de menus mientras editas. Durante una partida activa la musica del mod se silencia." },
     "duck-editor-preview": { "type": "bool", "name": "Bajar volumen durante la vista previa", "default": true, "enable-if": "play-in-editor" },
     "smooth-scenes": { "type": "bool", "name": "Fundidos de audio", "default": true },
+    "windows-media": { "type": "bool", "name": "Modo multimedia de Windows", "default": false,
+      "description": "Muestra un modo opcional para controlar aplicaciones de audio del PC. No requiere vincular Discord." },
+    "windows-scene-volume": { "type": "bool", "name": "Ajustar volumen de la app en niveles", "default": true, "enable-if": "windows-media",
+      "description": "Solo en modo Windows: baja la aplicacion elegida al jugar, usa el porcentaje de pausa y recupera su volumen al volver." },
     "hover-player": { "type": "title", "name": "Mini reproductor al pasar el puntero" },
     "mini-menu": { "type": "bool", "name": "Mini reproductor en el menu", "default": true },
     "mini-pause": { "type": "bool", "name": "Mini reproductor en pausa", "default": true }

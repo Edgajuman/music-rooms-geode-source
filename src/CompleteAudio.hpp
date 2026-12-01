@@ -29,27 +29,43 @@ private:
         operator HINTERNET() const { return value; }
     };
     using Ptr=std::shared_ptr<File>;
-    std::mutex m_mutex;
-    std::condition_variable m_changed;
-    std::array<Ptr,2> m_pending {},m_active {};
-    std::array<std::thread,2> m_workers {};
+    std::array<std::weak_ptr<File>,2> m_requests {};
     std::vector<Ptr> m_cache;
     bool m_stop=false;
     std::once_flag m_sweep;
+    std::filesystem::path m_dir;
 
-    void sweep(std::filesystem::path const& folder) {
+    static void sweepFiles(std::filesystem::path const& folder,bool stale) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(folder,ec),end;
+        for (;!ec && it!=end;it.increment(ec)) {
+            auto name=local::utf8(it->path().filename());
+            if (!name.starts_with("mr-cache-") || (name.size()!=77 && name.size()!=82)) continue;
+            auto id=std::string_view(name).substr(9,64);
+            if (!secret(id) || !(name.ends_with(".mp3") || name.ends_with(".mp3.part"))) continue;
+            auto type=it->symlink_status(ec);
+            if (ec || type.type()!=std::filesystem::file_type::regular) { ec.clear(); continue; }
+            if (stale) {
+                auto time=it->last_write_time(ec);
+                if (ec || std::filesystem::file_time_type::clock::now()-time<=std::chrono::hours(24)) { ec.clear(); continue; }
+            }
+            std::filesystem::remove(it->path(),ec);
+            ec.clear();
+        }
+    }
+    void sweep(std::filesystem::path const& root) {
         std::call_once(m_sweep,[&] {
+            sweepFiles(root,true);
             std::error_code ec;
-            std::filesystem::directory_iterator it(folder,ec),end;
+            std::filesystem::directory_iterator it(root,ec),end;
             for (;!ec && it!=end;it.increment(ec)) {
                 auto name=local::utf8(it->path().filename());
-                if (!name.starts_with("mr-cache-") || (name.size()!=77 && name.size()!=82)) continue;
-                auto id=std::string_view(name).substr(9,64);
-                if (!secret(id) || !(name.ends_with(".mp3") || name.ends_with(".mp3.part"))) continue;
-                if (!it->is_regular_file(ec) || ec) { ec.clear(); continue; }
+                if (!name.starts_with("mr-run-") || it->symlink_status(ec).type()!=std::filesystem::file_type::directory) { ec.clear(); continue; }
                 auto time=it->last_write_time(ec);
-                if (!ec && std::filesystem::file_time_type::clock::now()-time>std::chrono::hours(24))
+                if (!ec && std::filesystem::file_time_type::clock::now()-time>std::chrono::hours(24)) {
+                    sweepFiles(it->path(),true);
                     std::filesystem::remove(it->path(),ec);
+                }
                 ec.clear();
             }
         });
@@ -60,7 +76,7 @@ private:
     bool download(File& file) {
         auto folder=file.path.parent_path();
         std::filesystem::create_directories(folder);
-        sweep(folder);
+        sweep(folder.parent_path());
         auto part=file.path;
         part += ".part";
         struct Temp {
@@ -70,7 +86,7 @@ private:
         Handle session {WinHttpOpen(L"EdgaBot-Music-Rooms/1.3",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
         if (!session.value) return false;
-        WinHttpSetTimeouts(session,3500,5000,5000,7000);
+        WinHttpSetTimeouts(session,3000,4000,4000,4500);
         Handle origin {WinHttpConnect(session,L"edgabot.akiomae.xyz",INTERNET_DEFAULT_HTTPS_PORT,0)};
         if (!origin.value || file.cancelled) return false;
         auto url=L"/api/mod/music-rooms/v1/audio/stream/"+std::wstring(file.ticket.begin(),file.ticket.end());
@@ -109,27 +125,6 @@ private:
         std::filesystem::rename(part,file.path);
         return true;
     }
-    void run(size_t lane) {
-        for (;;) {
-            Ptr file;
-            {
-                auto lock=std::unique_lock(m_mutex);
-                m_changed.wait(lock,[&]{return m_stop || bool(m_pending[lane]);});
-                if (m_stop) return;
-                m_active[lane]=file=std::exchange(m_pending[lane],{});
-            }
-            bool ok=false;
-            try { ok=!file->cancelled && download(*file); } catch (...) {}
-            file->status.store(ok?Status::Ready:Status::Failed);
-            auto lock=std::lock_guard(m_mutex);
-            m_active[lane].reset();
-        }
-    }
-    CompleteAudio() {
-        m_workers[0]=std::thread([this]{run(0);});
-        try { m_workers[1]=std::thread([this]{run(1);}); }
-        catch (...) { stop(); throw; }
-    }
 public:
     static CompleteAudio& get() { static auto* cache=new CompleteAudio(); return *cache; }
     Ptr find(std::string_view key) {
@@ -139,7 +134,7 @@ public:
         return entry==m_cache.end()?Ptr{}:*entry;
     }
     Ptr begin(std::string key,std::string ticket,size_t count,bool ahead,std::filesystem::path const& root) {
-        if (!secret(ticket) || count<512 || count>40u*1024*1024) return {};
+        if (m_stop || !secret(ticket) || count<512 || count>40u*1024*1024) return {};
         if (auto current=find(key)) return current;
         for (auto it=m_cache.begin();it!=m_cache.end() && m_cache.size()>=4;) {
             if (it->use_count()==1 && (*it)->status.load()!=Status::Waiting) it=m_cache.erase(it);
@@ -148,29 +143,38 @@ public:
         if (m_cache.size()>=4) return {};
         auto file=std::make_shared<File>();
         file->key=std::move(key); file->ticket=std::move(ticket); file->size=count;
-        file->path=root/("mr-cache-"+file->ticket+".mp3");
-        {
-            auto lock=std::lock_guard(m_mutex);
-            if (m_stop) return {};
-            const size_t lane=ahead?1:0;
-            if (m_pending[lane]) { m_pending[lane]->cancelled=true; m_pending[lane]->status=Status::Failed; }
-            if (m_active[lane] && m_active[lane].use_count()<=3) m_active[lane]->cancelled=true;
-            m_pending[lane]=file;
-            m_cache.push_back(file);
+        if (m_dir.empty()) m_dir=root/("mr-run-"+std::to_string(GetCurrentProcessId())+"-"+
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        file->path=m_dir/("mr-cache-"+file->ticket+".mp3");
+        auto& slot=m_requests[ahead?1:0];
+        if (auto old=slot.lock();old && old->status.load()==Status::Waiting) {
+            old->cancelled=true; old->status=Status::Failed;
         }
-        m_changed.notify_all();
+        if (!ahead) if (auto prefetch=m_requests[1].lock();prefetch && prefetch->status.load()==Status::Waiting) {
+            prefetch->cancelled=true; prefetch->status=Status::Failed;
+        }
+        slot=file;
+        m_cache.push_back(file);
+        local::Worker::get().queue(ahead?local::Worker::Upcoming:local::Worker::Download,[this,file] {
+            bool ok=false;
+            try { ok=!file->cancelled && download(*file); } catch (...) {}
+            file->status.store(ok && !file->cancelled?Status::Ready:Status::Failed);
+        });
         return file;
     }
-    void stop() {
-        {
-            auto lock=std::lock_guard(m_mutex);
-            m_stop=true;
-            for (auto& job : m_pending) if (job) { job->cancelled=true; job.reset(); }
-            for (auto& job : m_active) if (job) job->cancelled=true;
+    void cancelPending() {
+        for (auto& weak:m_requests) if (auto job=weak.lock();job && job->status.load()==Status::Waiting) {
+            job->cancelled=true; job->status=Status::Failed;
         }
-        m_changed.notify_all();
-        for (auto& thread:m_workers) if (thread.joinable()) thread.join();
+    }
+    void stop() { m_stop=true; cancelPending(); }
+    void cleanup() {
         m_cache.clear();
+        if (m_dir.empty()) return;
+        sweepFiles(m_dir,false);
+        std::error_code ec;
+        std::filesystem::remove(m_dir,ec);
+        m_dir.clear();
     }
 };
 }

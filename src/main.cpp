@@ -21,6 +21,7 @@
 #include <Geode/utils/web.hpp>
 #include "AudioRelay.hpp"
 #include "CompleteAudio.hpp"
+#include "WindowsMedia.hpp"
 #include "DeviceCredential.hpp"
 #include "DockLayout.hpp"
 #include "GeodeCompat.hpp"
@@ -63,9 +64,13 @@ SceneAudio sceneAudio = SceneAudio::Menu;
 bool editorPreview = false;
 bool roomSelected = false;
 bool personalSelected = false;
+bool windowsSelected = false;
+bool windowsVisible = false;
 int masterVolume = 100;
 int lastAudibleVolume = 100;
 bool onlineAudio() { return roomSelected || personalSelected; }
+bool anyExternalAudio() { return onlineAudio() || windowsSelected; }
+bool allowWindowsMedia() { return Mod::get()->getSettingValue<bool>("windows-media"); }
 void unlinkExpired() { token.clear(); discordProfile = matjson::Value(); mr::device::forget(); }
 
 matjson::Value valueAt(matjson::Value const& row, std::string_view key) {
@@ -252,7 +257,7 @@ public:
         static auto* singleton = [] {
             auto bus = new MusicBus();
             bus->init();
-            bus->scheduleUpdate();
+            bus->schedule(schedule_selector(MusicBus::update),1.f/60.f);
             CCDirector::sharedDirector()->getScheduler()->resumeTarget(bus);
             if (FMOD::System_Create(&bus->m_system) == FMOD_OK) {
                 if (bus->m_system->init(12,FMOD_INIT_NORMAL,nullptr) != FMOD_OK) {
@@ -274,6 +279,14 @@ public:
     void add(Player* player) { m_players.push_back(player); }
     void remove(Player* player) { std::erase(m_players,player); }
     void update(float dt) override;
+    void shutdown() {
+        unscheduleAllSelectors();
+        if (m_system) {
+            m_system->release();
+            m_system=nullptr;
+            m_retired.clear();
+        } else update(0.f);
+    }
 };
 
 class Player {
@@ -307,7 +320,7 @@ public:
         }
         m_sound = nullptr;
         m_channel = nullptr;
-        m_bytes.clear();
+        ByteVector().swap(m_bytes);
         m_network = false;
         m_level = m_fromLevel = m_goalLevel = m_ramp = m_elapsed = 0.f;
     }
@@ -513,7 +526,6 @@ public:
         static auto* music = [] {
             auto node = new LocalMusic();
             node->init();
-            node->schedule(schedule_selector(LocalMusic::tick), .17f);
             // This node has no parent. Resume only its scheduled target.
             CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
             return node;
@@ -566,7 +578,7 @@ public:
     bool menuRequest() {
         if (sceneAudio != SceneAudio::Menu) return false;
         m_menu = true;
-        if (onlineAudio()) return true;
+        if (anyExternalAudio()) return true;
         if (!wanted()) { m_player.clear(); return false; }
         syncList();
         LocalCatalog::get().refresh();
@@ -588,7 +600,7 @@ public:
     }
     void apply() {
         auto volume = sceneVolume();
-        m_player.set(volume, m_userPaused || onlineAudio());
+        m_player.set(volume, m_userPaused || anyExternalAudio());
     }
     bool togglePause() {
         if (!m_player.active() && m_loading == Loading::None) { m_atEnd = m_attemptedCycle = false; next(); return false; }
@@ -602,7 +614,7 @@ public:
             if (state == Player::Opening::Ready) ready();
             else if (state == Player::Opening::Error || Clock::now() >= m_openUntil) readFallback();
         }
-        if (!onlineAudio() && wanted() && sceneVolume()>0.f) {
+        if (!anyExternalAudio() && wanted() && sceneVolume()>0.f) {
             syncList();
             if (m_loading != Loading::None || m_userPaused || m_atEnd) { apply(); return; }
             auto& catalog = LocalCatalog::get();
@@ -629,6 +641,8 @@ public:
     unsigned duration() const { return m_loading == Loading::None ? m_player.duration() : 0; }
     bool playing() const { return m_player.active() && !m_userPaused; }
     void seek(unsigned target) { m_player.synchronize(target, true); }
+    void suspendForExternal() { remember(); closeAudio(); }
+    void closeAudio() { ++m_generation; m_loading=Loading::None; m_player.clear(); }
 };
 
 using WebCallback = Function<void(web::WebResponse)>;
@@ -1142,7 +1156,6 @@ public:
         static auto* instance = [] {
             auto node = new RoomSession();
             node->init();
-            node->schedule(schedule_selector(RoomSession::tick),.30f);
             CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
             return node;
         }();
@@ -1366,7 +1379,6 @@ public:
         static auto* instance = [] {
             auto node = new PersonalSession();
             node->init();
-            node->schedule(schedule_selector(PersonalSession::tick),.30f);
             CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
             return node;
         }();
@@ -1638,7 +1650,6 @@ public:
         static auto* item=[] {
             auto node=new LinkImport();
             node->init();
-            node->schedule(schedule_selector(LinkImport::tick),.5f);
             CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
             return node;
         }();
@@ -1705,6 +1716,26 @@ void refreshPlaybackOutput() {
     LocalMusic::get().apply();
     RoomSession::getInstance().refreshOutput();
     PersonalSession::getInstance().apply();
+    float gain=1.f;
+    if (Mod::get()->getSettingValue<bool>("windows-scene-volume")) {
+        if (sceneAudio==SceneAudio::Playing) gain=0.f;
+        else if (sceneAudio==SceneAudio::Paused)
+            gain=Mod::get()->getSettingValue<bool>("play-in-pause")?percent("pause-volume"):0.f;
+    }
+    mr::system_media::pump(windowsSelected,windowsVisible,gain);
+}
+void useWindowsMedia(bool active) {
+    active=active && allowWindowsMedia();
+    if (active==windowsSelected) return;
+    windowsSelected=active;
+    if (active) {
+        PersonalSession::getInstance().stop();
+        RoomSession::getInstance().leave(false);
+        LocalMusic::get().suspendForExternal();
+        mr::CompleteAudio::get().cancelPending();
+        silenceVanillaMenu();
+    } else if (sceneAudio==SceneAudio::Menu) LocalMusic::get().menuRequest();
+    refreshPlaybackOutput();
 }
 void setMasterVolume(int value) {
     masterVolume = std::clamp(value,0,100);
@@ -1719,7 +1750,7 @@ void applyScene(SceneAudio phase) {
     if (audible(previous) && !audible(phase)) LocalMusic::get().remember();
     sceneAudio = phase;
     if (phase == SceneAudio::Menu) {
-        if (onlineAudio()) silenceVanillaMenu();
+        if (anyExternalAudio()) silenceVanillaMenu();
         else LocalMusic::get().menuRequest();
     }
     refreshPlaybackOutput();
@@ -1741,21 +1772,27 @@ CCScene* effectiveScene() {
 }
 
 class SceneObserver final : public CCNode {
+    float onlineIn=0.f,importIn=0.f;
+    template<class T> static T* belongs(T* node,CCScene* scene) {
+        for (auto parent=static_cast<CCNode*>(node);parent;parent=parent->getParent())
+            if (parent==scene) return node;
+        return nullptr;
+    }
 public:
     static void install() {
         auto node = new SceneObserver();
         node->init();
-        node->schedule(schedule_selector(SceneObserver::tick),.08f);
+        node->schedule(schedule_selector(SceneObserver::tick),.16f);
         CCDirector::sharedDirector()->getScheduler()->resumeTarget(node);
     }
-    void tick(float) {
+    void tick(float dt) {
         auto scene = effectiveScene();
         if (!scene) return;
         const auto wasPreview = std::exchange(editorPreview,false);
         const auto previous = sceneAudio;
-        if (auto play = sceneLayer<PlayLayer>(scene)) {
+        if (auto play=belongs(PlayLayer::get(),scene)) {
             applyScene(play->m_isPaused ? SceneAudio::Paused : SceneAudio::Playing);
-        } else if (auto editor = sceneLayer<LevelEditorLayer>(scene)) {
+        } else if (auto editor=belongs(LevelEditorLayer::get(),scene)) {
             if (editor->m_playbackMode == PlaybackMode::Playing) applyScene(SceneAudio::Playing);
             else {
                 editorPreview = editor->m_editorUI && editor->m_editorUI->m_isPlayingMusic;
@@ -1764,11 +1801,21 @@ public:
         }
         else applyScene(SceneAudio::Menu);
         if (previous == sceneAudio && editorPreview != wasPreview) refreshPlaybackOutput();
+        if (windowsSelected) refreshPlaybackOutput();
+        else if (!onlineAudio()) LocalMusic::get().tick(dt);
+        onlineIn-=dt;
+        if (onlineIn<=0.f) {
+            onlineIn=.30f;
+            if (roomSelected) RoomSession::getInstance().tick(dt);
+            if (personalSelected) PersonalSession::getInstance().tick(dt);
+        }
+        importIn-=dt;
+        if (importIn<=0.f) { importIn=.50f; LinkImport::get().tick(dt); }
     }
 };
 
 class Panel final : public Popup {
-    enum class Mode { Local, Personal, Rooms };
+    enum class Mode { Local, Personal, Rooms, Windows };
     inline static Panel* opened = nullptr;
     inline static bool localPickerOpen = false;
     static constexpr float W = 506.f, H = 288.f;
@@ -1785,7 +1832,9 @@ class Panel final : public Popup {
         *nowHeart = nullptr,*nowLiked = nullptr;
     std::array<CCSprite*,3> resultGlyph {},itemHeart {},itemLiked {};
     std::array<CCSprite*,4> queueGrip {};
-    std::array<CCMenuItemSpriteExtra*,3> modeBtn {}, resultBtn {}, appendBtn {},itemFavorite {};
+    std::array<CCMenuItemSpriteExtra*,3> resultBtn {}, appendBtn {},itemFavorite {};
+    std::array<CCMenuItemSpriteExtra*,4> modeBtn {};
+    std::array<CCMenuItemSpriteExtra*,20> seekBtns {};
     std::array<CCMenuItemSpriteExtra*,4> sourceBtn {}, queueBtn {};
     std::array<CCLabelBMFont*,3> rowTitle {}, rowMeta {};
     std::array<CCLabelBMFont*,4> queueRow {}, queueMeta {}, queueIndex {};
@@ -1793,6 +1842,9 @@ class Panel final : public Popup {
         *ncsBtn = nullptr, *idBtn = nullptr, *loopBtn = nullptr, *retryBtn = nullptr, *backBtn = nullptr, *roomAddBtn = nullptr,
         *resumeBtn = nullptr,*playlistsBtn = nullptr,*favoriteBtn = nullptr,*finishAddingBtn = nullptr,
         *trackLinkBtn = nullptr,*roomLinkBtn = nullptr,*localFilesBtn = nullptr,*localFolderBtn = nullptr;
+    CCMenuItemSpriteExtra *searchBtn=nullptr,*windowsRefreshBtn=nullptr,*playbackBtn=nullptr,*previousBtn=nullptr,*nextBtn=nullptr,
+        *volumeDownBtn=nullptr,*volumeUpBtn=nullptr;
+    std::shared_ptr<std::vector<std::uint8_t> const> windowsArt;
     mr::ui::QuickSettings* quickSettings = nullptr;
     mr::ui::PlaylistPane* playlistPane = nullptr;
     bool paneLocal = true;
@@ -1853,6 +1905,20 @@ class Panel final : public Popup {
         if (banner) { banner->setOpacity(39); m_mainLayer->addChild(banner,-2); }
         if (cover) m_mainLayer->addChild(cover,1);
     }
+    void loadWindowsArt(std::shared_ptr<std::vector<std::uint8_t> const> const& image) {
+        if (coverUrl=="windows-session" && image==windowsArt) return;
+        coverUrl="windows-session";
+        windowsArt=image;
+        if (cover) { cover->removeFromParent(); cover=nullptr; }
+        if (banner) { banner->removeFromParent(); banner=nullptr; }
+        if (image) if (auto texture=mr::skin::decodeImage(*image)) {
+            cover=mr::skin::textureSprite(texture,159,128,72,72);
+            banner=mr::skin::textureSprite(texture,234,126,244,115);
+            if (banner) { banner->setOpacity(42); m_mainLayer->addChild(banner,-2); }
+            if (cover) m_mainLayer->addChild(cover,1);
+            texture->release();
+        }
+    }
     void loadAvatar(std::string url) {
         if (url == avatarUrl) return;
         avatarUrl = std::move(url);
@@ -1891,6 +1957,10 @@ class Panel final : public Popup {
     }
     void redraw(float) {
         using namespace mr::skin;
+        if (mode==Mode::Windows && !allowWindowsMedia()) { showMode(Mode::Local); return; }
+        const bool win=mode==Mode::Windows;
+        auto desktop=win?mr::system_media::snapshot():std::shared_ptr<mr::system_media::Snapshot const>();
+        auto const current=win?desktop->current:mr::system_media::Session{};
         auto& shared = RoomSession::getInstance();
         auto& personal = PersonalSession::getInstance();
         auto& library = LocalMusic::get();
@@ -1899,17 +1969,28 @@ class Panel final : public Popup {
         auto audioTrack = roomSelected ? roomTrack : personalSelected ? personal.track() : matjson::Value();
         auto roomQueue = valueAt(shared.state(), "queue").asArray().unwrapOrDefault();
         const auto streamMode = roomSelected ? Mode::Rooms : personalSelected ? Mode::Personal : Mode::Local;
-        std::string trackTitle = onlineAudio() ? stringAt(audioTrack,"title") : library.name();
-        std::string trackAuthor = onlineAudio() ? stringAt(audioTrack,"author") : library.artist();
-        const bool playing = roomSelected ? shared.playing() && shared.hasAudio() : personalSelected ? personal.playing() : library.playing();
-        const auto duration = roomSelected ? shared.duration() : personalSelected ? personal.duration() : library.duration();
-        const auto position = roomSelected ? shared.position() : personalSelected ? personal.position() : library.position();
-        if (trackTitle.empty()) trackTitle = "Esperando una pista";
-        const bool codeVisible = !code.empty() && token.empty();
-        const bool searchView = browsing && !codeVisible;
+        std::string trackTitle = win?current.title:onlineAudio() ? stringAt(audioTrack,"title") : library.name();
+        std::string trackAuthor = win?current.artist:onlineAudio() ? stringAt(audioTrack,"author") : library.artist();
+        const bool playing = win?current.playing:roomSelected ? shared.playing() && shared.hasAudio() : personalSelected ? personal.playing() : library.playing();
+        const auto duration = win?current.duration:roomSelected ? shared.duration() : personalSelected ? personal.duration() : library.duration();
+        const auto position = win?current.position:roomSelected ? shared.position() : personalSelected ? personal.position() : library.position();
+        if (trackTitle.empty()) trackTitle = win?"Esperando audio en el PC":"Esperando una pista";
+        const bool codeVisible = !win && !code.empty() && token.empty();
+        const bool searchView = !win && browsing && !codeVisible;
+        input->setVisible(!win);
+        input->setEnabled(!win);
+        visible(searchBtn,!win);
+        visible(windowsRefreshBtn,win);
+        visible(modeBtn[3],allowWindowsMedia());
+        playbackBtn->setEnabled(!win || (playing?current.pause:current.play));
+        previousBtn->setEnabled(!win || current.previous);
+        nextBtn->setEnabled(!win || current.next);
+        volumeDownBtn->setEnabled(!win || current.volume>=0);
+        volumeUpBtn->setEnabled(!win || current.volume>=0);
+        for (auto button:seekBtns) button->setEnabled(!win || current.seek);
 
         put(footerTrack, trackTitle, 122,.61f,29);
-        put(footerArtist, trackAuthor.empty() ? streamMode == Mode::Local ? "Biblioteca local" : streamMode == Mode::Rooms ? "Sala EdgaBot" : "Modo personal" : trackAuthor, 115,.44f,27);
+        put(footerArtist, trackAuthor.empty() ? win ? current.app : streamMode == Mode::Local ? "Biblioteca local" : streamMode == Mode::Rooms ? "Sala EdgaBot" : "Modo personal" : trackAuthor, 115,.44f,27);
         auto displayName = stringAt(discordProfile,"name");
         put(profileName, token.empty() ? "Conecta Discord" : displayName.empty() ? "Cuenta vinculada" : displayName,79,.55f,22);
         auto username = stringAt(discordProfile, "username");
@@ -1930,11 +2011,11 @@ class Panel final : public Popup {
         visible(linkBtn, token.empty() && mode==Mode::Rooms);
         visible(leaveBtn, mode == Mode::Rooms && roomSelected && !codeVisible);
         visible(libraryBtn, mode == Mode::Local);
-        visible(ncsBtn, mode == Mode::Local && !codeVisible);
-        visible(idBtn, mode == Mode::Local && !codeVisible);
+        visible(ncsBtn, mode == Mode::Local && !codeVisible && listTarget.empty());
+        visible(idBtn, mode == Mode::Local && !codeVisible && listTarget.empty());
         visible(loopBtn, mode == Mode::Personal && !codeVisible);
-        visible(playlistsBtn,mode!=Mode::Rooms && !codeVisible);
-        visible(finishAddingBtn,!listTarget.empty() && mode!=Mode::Rooms && !codeVisible);
+        visible(playlistsBtn,!win && mode!=Mode::Rooms && !codeVisible);
+        visible(finishAddingBtn,!win && !listTarget.empty() && mode!=Mode::Rooms && !codeVisible);
         if (repeatIcon) repeatIcon->setVisible(mode == Mode::Personal && !codeVisible);
         repeatState->setVisible(mode == Mode::Personal && !codeVisible);
         put(repeatState,personal.loop ? "Repetir: si" : "Repetir: no",52,.43f,14);
@@ -1951,9 +2032,9 @@ class Panel final : public Popup {
             }
         }
         if (mode == Mode::Personal) rounded(mainArt,113.f + 44.f*provider,190,42,17,7,0x3c2b56);
-        if (mode == Mode::Personal && !codeVisible) rounded(mainArt,17,104,76,18,5,secondary);
+        if (mode == Mode::Personal && !codeVisible) rounded(mainArt,17,80,76,18,5,secondary);
 
-        put(section, codeVisible ? "VINCULA TU CUENTA" : searchView ? mode == Mode::Rooms ? "SALAS PUBLICAS" : "RESULTADOS" : "SONANDO AHORA",193,.48f,34);
+        put(section, win?"MULTIMEDIA DE WINDOWS":codeVisible ? "VINCULA TU CUENTA" : searchView ? mode == Mode::Rooms ? "SALAS PUBLICAS" : "RESULTADOS" : "SONANDO AHORA",193,.48f,34);
         title->setVisible(!searchView); artist->setVisible(!searchView); details->setVisible(!searchView);
         heroInk->setVisible(!searchView);
         fallbackArt->setVisible(!searchView && !cover);
@@ -1961,14 +2042,19 @@ class Panel final : public Popup {
             put(title, codeVisible ? code : trackTitle, 142,.99f,38);
             put(artist, codeVisible ? "Codigo de un solo uso" : trackAuthor, 142,.61f,36);
             auto activeList=streamMode!=Mode::Rooms ? mr::lists::Shelf::get(streamMode==Mode::Local).active() : nullptr;
-            auto summary = activeList ? activeList->name : streamMode == Mode::Rooms ? stringAt(shared.snapshot,"name") : streamMode == Mode::Personal ? platform(audioTrack) + "  /  Personal" : "BIBLIOTECA DEL JUEGO";
+            auto summary = win?(current.app.empty()?"Selecciona una aplicacion":current.app):activeList ? activeList->name : streamMode == Mode::Rooms ? stringAt(shared.snapshot,"name") : streamMode == Mode::Personal ? platform(audioTrack) + "  /  Personal" : "BIBLIOTECA DEL JUEGO";
             put(details, codeVisible ? "Pegalo en EdgaBot para continuar." : summary, 151,.47f,39);
         }
-        loadCover(codeVisible ? "" : stringAt(audioTrack,"artwork"),!codeVisible && !onlineAudio() ? library.track().path : std::string());
+        if (win) loadWindowsArt(desktop->art);
+        else {
+            windowsArt.reset();
+            loadCover(codeVisible ? "" : stringAt(audioTrack,"artwork"),!codeVisible && !onlineAudio() ? library.track().path : std::string());
+        }
+        fallbackArt->setVisible(!searchView && !cover);
         if (banner) banner->setVisible(!searchView);
         if (cover) cover->setVisible(!searchView);
-        const auto playingKey=stringAt(nowItem(),"key");
-        const bool showFavorite=!playingKey.empty() && !searchView && !codeVisible;
+        const auto playingKey=win?std::string():stringAt(nowItem(),"key");
+        const bool showFavorite=!win && !playingKey.empty() && !searchView && !codeVisible;
         const bool liked=showFavorite && mr::lists::Shelf::get(!onlineAudio()).liked(playingKey);
         visible(favoriteBtn,showFavorite);
         if (nowHeart) nowHeart->setVisible(showFavorite && !liked);
@@ -1997,21 +2083,30 @@ class Panel final : public Popup {
         }
 
         auto const& list = personal.queue();
-        auto active=mode!=Mode::Rooms ? store().active() : nullptr;
-        size_t count = mode == Mode::Personal ? list.size() : mode == Mode::Rooms ? roomQueue.size() : active ? active->tracks.size() : local.size();
+        auto active=!win && mode!=Mode::Rooms ? store().active() : nullptr;
+        size_t count = win?desktop->sessions.size():mode == Mode::Personal ? list.size() : mode == Mode::Rooms ? roomQueue.size() : active ? active->tracks.size() : local.size();
         if (queuePage*4 >= count) queuePage = 0;
-        put(queueTitle, active ? active->name : mode == Mode::Local ? "Tu biblioteca" : "Cola de musica",110,.65f,20);
+        put(queueTitle, win?"Aplicaciones":active ? active->name : mode == Mode::Local ? "Tu biblioteca" : "Cola de musica",110,.65f,20);
         const bool dragQueue=sortableQueueSize()>1;
-        put(queueCount, count ? fmt::format("{} pistas{}",count,dragQueue?" / arrastra":"") : "Sin pistas en la cola",105,.43f,28);
+        put(queueCount, win?fmt::format("{} fuente(s) de audio",count):count ? fmt::format("{} pistas{}",count,dragQueue?" / arrastra":"") : "Sin pistas en la cola",105,.43f,28);
         put(queuePageText,count ? fmt::format("{} / {}",queuePage+1,(count+3)/4) : "-",37,.42f,14);
         for(size_t i=0; i<4; ++i) {
             const auto idx = queuePage*4+i;
             const bool show = idx < count;
-            auto real = mode == Mode::Personal && personalSelected && idx == personal.index();
+            auto real = win?show && desktop->sessions[idx].id==current.id:mode == Mode::Personal && personalSelected && idx == personal.index();
             visible(queueBtn[i], show && (mode != Mode::Rooms));
             queueRow[i]->setVisible(show); queueMeta[i]->setVisible(show); queueIndex[i]->setVisible(show && !dragQueue);
             if (queueGrip[i]) queueGrip[i]->setVisible(show && dragQueue);
             if (!show) continue;
+            if (win) {
+                auto const& source=desktop->sessions[idx];
+                rounded(mainArt,371,176.f-27.f*i,119,23,5,real?0x34294d:side);
+                put(queueIndex[i],fmt::format("{:02}",idx+1),14,.42f,4);
+                queueIndex[i]->setColor(rgb(real?mint:dim));
+                put(queueRow[i],source.app,94,.53f,24);
+                put(queueMeta[i],real?"Seleccionada":source.media?"Multimedia":"Solo volumen",90,.42f,25);
+                continue;
+            }
             auto song = mode == Mode::Personal ? list[idx] : mode == Mode::Rooms ? roomQueue[idx] : active ? active->tracks[idx] : matjson::Value();
             if (mode==Mode::Local && active && !onlineAudio()) real=stringAt(song,"key")==playingKey;
             auto line = mode == Mode::Local && !active ? local[idx].title : stringAt(song,"title");
@@ -2024,22 +2119,23 @@ class Panel final : public Popup {
             put(queueRow[i],line,94,.53f,24);
         }
 
-        const auto status = roomSelected || mode == Mode::Rooms ? shared.status() : personalSelected ? personal.status() : library.status();
+        const auto status = win?desktop->status:roomSelected || mode == Mode::Rooms ? shared.status() : personalSelected ? personal.status() : library.status();
         std::string line = !message.empty() ? message : status;
-        if (mode!=Mode::Local) if (auto browser=LinkImport::get().notice(); !browser.empty()) line=std::move(browser);
+        if (!win && mode!=Mode::Local) if (auto browser=LinkImport::get().notice(); !browser.empty()) line=std::move(browser);
+        if (win && line.empty()) line="Detectando audio en Windows...";
         if (line.empty()) line = !identityStatus.empty() ? identityStatus : searchView && !results() ? "No hay resultados disponibles." : "Escucha y organiza tu musica.";
         put(notice,line,192,.45f,87);
         notice->setColor(rgb((roomSelected && shared.audioError()) || (personalSelected && personal.failed()) ? 0xe8ba8e : dim));
         put(clockLeft,time(position),31,.39f,9);
         put(clockRight,duration ? time(duration) : "--:--",36,.39f,9);
-        put(volumeLabel,fmt::format("{}%", masterVolume), 25, .49f,5);
+        put(volumeLabel,win?(current.volume<0?"--":current.muted?"Mute":fmt::format("{}%",current.volume)):fmt::format("{}%", masterVolume), 25, .49f,5);
 
         seekInk->clear();
         rounded(seekInk,157,17,186,2.8f,1.3f,0x504366);
         if (duration) {
             float f = std::min(1.f, static_cast<float>(position)/duration);
             if (f > 0.f) rounded(seekInk,157,17,186*f,2.8f,1.3f,accent);
-            rounded(seekInk,154.3f+186*f,15.7f,5.4f,5.4f,2.5f,text);
+            if (!win || current.seek) rounded(seekInk,154.3f+186*f,15.7f,5.4f,5.4f,2.5f,text);
         }
         if (playGlyph) playGlyph->setVisible(!playing);
         if (pauseGlyph) pauseGlyph->setVisible(playing);
@@ -2061,6 +2157,9 @@ class Panel final : public Popup {
         LocalCatalog::get().refresh(); filterLocal();
     }
     void showMode(Mode next) {
+        if (next==Mode::Windows && !allowWindowsMedia()) return;
+        windowsVisible=next==Mode::Windows;
+        useWindowsMedia(windowsVisible);
         ++view; searching = false;
         listTarget.clear();
         mode = next; page = queuePage = 0; message.clear();
@@ -2445,7 +2544,10 @@ class Panel final : public Popup {
     void onAppend(CCObject* sender) { playResult(page*3+static_cast<CCNode*>(sender)->getTag(),true); }
     void onQueue(CCObject* sender) {
         auto idx = queuePage*4+static_cast<CCNode*>(sender)->getTag();
-        if (mode == Mode::Local) {
+        if (mode==Mode::Windows) {
+            auto state=mr::system_media::snapshot();
+            if (idx<state->sessions.size()) mr::system_media::request(mr::system_media::Command::Select,0,state->sessions[idx].id);
+        } else if (mode == Mode::Local) {
             if (auto list=store().active()) {
                 if (idx>=list->tracks.size()) return;
                 if (listenList(true,list->id,stringAt(list->tracks[idx],"key"))) { message.clear(); browsing=false; }
@@ -2495,7 +2597,8 @@ class Panel final : public Popup {
     void onPlayPause(CCObject*) {
         message.clear(); browsing = false;
         auto& room = RoomSession::getInstance();
-        if (roomSelected) room.control(room.playing() ? "pause" : "resume");
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Toggle,0,mr::system_media::snapshot()->current.id);
+        else if (roomSelected) room.control(room.playing() ? "pause" : "resume");
         else if (personalSelected || (mode == Mode::Personal && !PersonalSession::getInstance().queue().empty())) {
             if (token.empty()) message = "Vincula Discord para recuperar tu cola.";
             else PersonalSession::getInstance().toggle();
@@ -2505,14 +2608,16 @@ class Panel final : public Popup {
     }
     void onPrevious(CCObject*) {
         message.clear(); browsing = false;
-        if (roomSelected) RoomSession::getInstance().control("previous");
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Previous,0,mr::system_media::snapshot()->current.id);
+        else if (roomSelected) RoomSession::getInstance().control("previous");
         else if (personalSelected) PersonalSession::getInstance().previous();
         else LocalMusic::get().seek(0);
         redraw(0);
     }
     void onNext(CCObject*) {
         message.clear(); browsing = false;
-        if (roomSelected) RoomSession::getInstance().control("skip");
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Next,0,mr::system_media::snapshot()->current.id);
+        else if (roomSelected) RoomSession::getInstance().control("skip");
         else if (personalSelected) PersonalSession::getInstance().next();
         else LocalMusic::get().next();
         redraw(0);
@@ -2526,7 +2631,11 @@ class Panel final : public Popup {
     void onSeek(CCObject* sender) {
         auto segment = static_cast<CCNode*>(sender)->getTag();
         auto set = [segment](unsigned duration) { return static_cast<unsigned>((static_cast<double>(duration) * segment) / 19.0); };
-        if (roomSelected) {
+        if (windowsSelected) {
+            auto state=mr::system_media::snapshot();
+            if (state->current.seek) mr::system_media::request(mr::system_media::Command::Seek,
+                static_cast<int>(set(state->current.duration)),state->current.id);
+        } else if (roomSelected) {
             auto& room = RoomSession::getInstance();
             if (room.duration()) room.control("seek","",set(room.duration()));
         } else if (personalSelected) {
@@ -2539,9 +2648,12 @@ class Panel final : public Popup {
         redraw(0);
     }
     void onVolume(CCObject* sender) {
-        setMasterVolume(masterVolume+static_cast<CCNode*>(sender)->getTag());
+        auto step=static_cast<CCNode*>(sender)->getTag();
+        if (windowsSelected) mr::system_media::request(mr::system_media::Command::Volume,step,mr::system_media::snapshot()->current.id);
+        else setMasterVolume(masterVolume+step);
         redraw(0);
     }
+    void onWindowsRefresh(CCObject*) { mr::system_media::request(mr::system_media::Command::Refresh); }
     void onRetry(CCObject*) {
         message.clear();
         if (roomSelected) RoomSession::getInstance().retry();
@@ -2624,7 +2736,7 @@ public:
         glyph(m_mainLayer,"volume",412,43,11,dim);
         label(m_mainLayer,"VOLUMEN",439,43,.41f,dim);
         label(m_mainLayer,"F8 / Geode",335,260,.40f,dim)->setAnchorPoint({1,.5f});
-        resumeName = label(m_mainLayer," ",55,121,.4f,dim);
+        resumeName = label(m_mainLayer," ",55,96,.4f,dim);
         heroInk = CCDrawNode::create();
         rounded(heroInk,122,91,74,74,8,0x432b61);
         m_mainLayer->addChild(heroInk,-1);
@@ -2640,10 +2752,12 @@ public:
         button("",478,260,23,24,menu_selector(Panel::onCloseButton),"close",true);
         button("Ajustes",271,260,53,20,menu_selector(Panel::onSettings));
         button("",406,260,109,26,menu_selector(Panel::onAccount),{},true);
-        button("Buscar",331,220,48,20,menu_selector(Panel::onSearch));
+        searchBtn=button("Buscar",331,220,48,20,menu_selector(Panel::onSearch));
+        windowsRefreshBtn=button("Actualizar fuentes",235,220,144,20,menu_selector(Panel::onWindowsRefresh),"volume");
         modeBtn[0] = button("Local",55,211,78,22,menu_selector(Panel::onMode),"music",true,0);
         modeBtn[1] = button("Personal",55,186,78,22,menu_selector(Panel::onMode),"headphones",true,1);
         modeBtn[2] = button("Salas publicas",55,161,78,22,menu_selector(Panel::onMode),"rooms",true,2);
+        modeBtn[3] = button("Windows",55,136,78,22,menu_selector(Panel::onMode),"volume",true,3);
         importBtn = button("Playlist",343,198,35,17,menu_selector(Panel::onImport));
         trackLinkBtn = button("Enlace",307,198,35,17,menu_selector(Panel::onTrackLink));
         roomLinkBtn = button("Enlace",343,198,35,17,menu_selector(Panel::onTrackLink));
@@ -2655,16 +2769,16 @@ public:
             sourceBtn[i] = button(sources[i],134.f+i*44.f,198,42,17,menu_selector(Panel::onSource),{},true,static_cast<int>(i));
         linkBtn = button("Vincular",55,108,75,19,menu_selector(Panel::launchPair));
         copyBtn = button("Copiar codigo",55,86,75,19,menu_selector(Panel::copy));
-        libraryBtn = button("Biblioteca",55,114,76,17,menu_selector(Panel::onLibrary),{},true);
-        playlistsBtn = button("Playlists",55,137,76,17,menu_selector(Panel::onPlaylists),"list");
+        libraryBtn = button("Biblioteca",55,90,76,17,menu_selector(Panel::onLibrary),{},true);
+        playlistsBtn = button("Playlists",55,112,76,17,menu_selector(Panel::onPlaylists),"list");
         finishAddingBtn = button("Volver a lista",55,68,75,12,menu_selector(Panel::onPlaylists));
         favoriteBtn = button("",342,179,21,19,menu_selector(Panel::onCurrentFavorite));
         nowHeart = buttonGlyph(favoriteBtn,"heart",14,text);
         nowLiked = buttonGlyph(favoriteBtn,"heart-fill",14,0xf29cd1);
-        ncsBtn = button("NCS",36,87,33,18,menu_selector(Panel::onNCS));
-        idBtn = button("Por ID",74,87,37,18,menu_selector(Panel::onId));
+        ncsBtn = button("NCS",36,72,33,17,menu_selector(Panel::onNCS));
+        idBtn = button("Por ID",74,72,37,17,menu_selector(Panel::onId));
         leaveBtn = button("Salir de sala",55,86,75,19,menu_selector(Panel::onLeave));
-        resumeBtn = button("Volver a sala",55,138,75,18,menu_selector(Panel::onResumeRoom));
+        resumeBtn = button("Volver a sala",55,114,75,18,menu_selector(Panel::onResumeRoom));
         backBtn = button("",317,69,18,15,menu_selector(Panel::onPage),"prev",true,0);
         moreBtn = button("",339,69,18,15,menu_selector(Panel::onPage),"next",true,1);
         for (int i=0; i<3; ++i) {
@@ -2699,23 +2813,27 @@ public:
                 if (moved) { message="Orden guardado."; redraw(0); }
             }
         })) m_mainLayer->addChild(drag,90);
-        button("Anterior",202,43,57,19,menu_selector(Panel::onPrevious),"back",true);
-        auto playbackButton = button("",250,43,28,27,menu_selector(Panel::onPlayPause),{},true);
-        playGlyph = buttonGlyph(playbackButton,"play",16,surface);
-        pauseGlyph = buttonGlyph(playbackButton,"pause",16,surface);
-        button("Siguiente",298,43,58,19,menu_selector(Panel::onNext),"skip",true);
-        loopBtn = button("",55,113,76,18,menu_selector(Panel::onLoop),{},true);
-        repeatIcon = glyph(m_mainLayer,"loop",30,113,13,mint);
-        repeatState = label(m_mainLayer," ",44,113,.43f,mint,true);
+        previousBtn=button("Anterior",202,43,57,19,menu_selector(Panel::onPrevious),"back",true);
+        playbackBtn=button("",250,43,28,27,menu_selector(Panel::onPlayPause),{},true);
+        playGlyph = buttonGlyph(playbackBtn,"play",16,surface);
+        pauseGlyph = buttonGlyph(playbackBtn,"pause",16,surface);
+        nextBtn=button("Siguiente",298,43,58,19,menu_selector(Panel::onNext),"skip",true);
+        loopBtn = button("",55,89,76,18,menu_selector(Panel::onLoop),{},true);
+        repeatIcon = glyph(m_mainLayer,"loop",30,89,13,mint);
+        repeatState = label(m_mainLayer," ",44,89,.43f,mint,true);
         retryBtn = button("Reintentar",367,43,54,17,menu_selector(Panel::onRetry));
         for (int i=0; i<20; ++i)
-            button("",157.f+186.f*i/19.f,18,9.8f,12,menu_selector(Panel::onSeek),{},true,i);
-        button("",409,26,20,17,menu_selector(Panel::onVolume),"minus",true,-10);
-        button("",455,26,20,17,menu_selector(Panel::onVolume),"plus",true,10);
-        mode = roomSelected ? Mode::Rooms : personalSelected ? Mode::Personal :
+            seekBtns[i]=button("",157.f+186.f*i/19.f,18,9.8f,12,menu_selector(Panel::onSeek),{},true,i);
+        volumeDownBtn=button("",409,26,20,17,menu_selector(Panel::onVolume),"minus",true,-10);
+        volumeUpBtn=button("",455,26,20,17,menu_selector(Panel::onVolume),"plus",true,10);
+        mode = windowsSelected?Mode::Windows:roomSelected ? Mode::Rooms : personalSelected ? Mode::Personal :
             RoomSession::getInstance().hasBookmark() ? Mode::Rooms : Mode::Local;
-        if (stringAt(discordProfile,"name").empty()) loadProfile();
-        refreshLocal(false);
+        windowsVisible=mode==Mode::Windows;
+        if (windowsVisible) refreshPlaybackOutput();
+        else {
+            if (stringAt(discordProfile,"name").empty()) loadProfile();
+            refreshLocal(false);
+        }
         if (mode == Mode::Rooms && !roomSelected) fetchRooms();
         redraw(0);
         schedule(schedule_selector(Panel::redraw), .30f);
@@ -2728,11 +2846,15 @@ public:
         Popup::keyBackClicked();
     }
     void onClose(CCObject* sender) override {
+        windowsVisible=false;
+        if (windowsSelected) refreshPlaybackOutput();
         closed = true;
         if (opened == this) opened = nullptr;
         Popup::onClose(sender);
     }
     void onExit() override {
+        windowsVisible=false;
+        if (windowsSelected) refreshPlaybackOutput();
         closed = true;
         if (opened == this) opened = nullptr;
         Popup::onExit();
@@ -2913,7 +3035,7 @@ class MusicDock final : public CCNode {
         m_pauseIcon = buttonGlyph(m_controls[1],"pause",13,accent);
         m_volumeIcon = buttonGlyph(m_controls[3],"volume",11,accent);
         closeTray();
-        scheduleUpdate();
+        schedule(schedule_selector(MusicDock::update),1.f/32.f);
         return true;
     }
 public:
@@ -2980,6 +3102,8 @@ $on_mod(Loaded) {
     listenForSettingChanges<int64_t>("menu-volume", [](int64_t) { refreshPlaybackOutput(); });
     listenForSettingChanges<int64_t>("pause-volume", [](int64_t) { refreshPlaybackOutput(); });
     listenForSettingChanges<bool>("duck-editor-preview", [](bool) { refreshPlaybackOutput(); });
+    listenForSettingChanges<bool>("windows-media", [](bool enabled) { if (!enabled) useWindowsMedia(false); });
+    listenForSettingChanges<bool>("windows-scene-volume", [](bool) { refreshPlaybackOutput(); });
     listenForKeybindSettingPresses("toggle-player", [](Keybind const&, bool down, bool repeat, double) {
         if (!down || repeat) return false;
         return Panel::toggle();
@@ -2995,8 +3119,11 @@ $on_game(Exiting) {
     if (Mod::get()->saveData().isErr()) log::warn("Could not save Music Rooms playback state.");
     PersonalSession::getInstance().releaseAudio();
     RoomSession::getInstance().leave(false);
+    LocalMusic::get().closeAudio();
     mr::CompleteAudio::get().stop();
-    mr::local::Worker::get().stop();
+    mr::local::Worker::get().stop(mr::system_media::stopOnWorker);
+    MusicBus::get().shutdown();
+    mr::CompleteAudio::get().cleanup();
 }
 
 class $modify(MusicRoomsMenu, MenuLayer) {
